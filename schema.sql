@@ -146,3 +146,68 @@ CREATE TABLE IF NOT EXISTS push_outbox (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_push_outbox_due ON push_outbox(status, next_attempt_at, id);
+
+-- Per-order conversation between customer and studio admin.
+CREATE TABLE IF NOT EXISTS order_messages (
+  id BIGSERIAL PRIMARY KEY,
+  order_id TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  sender_role TEXT NOT NULL CHECK (sender_role IN ('customer', 'admin')),
+  body TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_order_messages_order_id ON order_messages(order_id, id);
+
+-- File metadata stored in Cloudflare R2 (input from customer, draft/final from studio).
+CREATE TABLE IF NOT EXISTS order_files (
+  id BIGSERIAL PRIMARY KEY,
+  order_id TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  uploaded_by INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  uploader_role TEXT NOT NULL CHECK (uploader_role IN ('customer', 'admin')),
+  kind TEXT NOT NULL CHECK (kind IN ('input', 'draft', 'final')),
+  file_name TEXT NOT NULL,
+  file_size BIGINT NOT NULL CHECK (file_size > 0),
+  mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+  storage_key TEXT NOT NULL UNIQUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_order_files_order_id ON order_files(order_id, created_at DESC);
+
+-- Fallback binary storage in PostgreSQL when Cloudflare R2 / S3 is not configured.
+CREATE TABLE IF NOT EXISTS order_file_blobs (
+  storage_key TEXT PRIMARY KEY,
+  order_id TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  data BYTEA NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_order_file_blobs_order_id ON order_file_blobs(order_id);
+
+-- In-app notifications for customers.
+CREATE TABLE IF NOT EXISTS user_notifications (
+  id BIGSERIAL PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  order_id TEXT REFERENCES orders(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  is_read BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_user_notifications_user ON user_notifications(user_id, is_read, id DESC);
+
+-- Idempotent log of incoming bank payment webhooks (SePay / Casso).
+CREATE TABLE IF NOT EXISTS payment_webhook_events (
+  id BIGSERIAL PRIMARY KEY,
+  provider TEXT NOT NULL,
+  external_id TEXT NOT NULL,
+  order_id TEXT REFERENCES orders(id) ON DELETE SET NULL,
+  amount BIGINT NOT NULL,
+  content TEXT NOT NULL DEFAULT '',
+  processed BOOLEAN NOT NULL DEFAULT FALSE,
+  raw_payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (provider, external_id)
+);
+
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS quote_note TEXT NOT NULL DEFAULT '';
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS cancel_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS quoted_at TIMESTAMPTZ;

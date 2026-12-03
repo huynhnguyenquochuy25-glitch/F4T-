@@ -22,8 +22,11 @@
                         viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8">
                         <path d="M2 4l4 4 4-4" />
                     </svg></button>
-                <div class="dm"><a href="#viec">Thiết kế PowerPoint</a><a href="#viec">Viết content</a><a
-                        href="#viec">Coursera</a><a href="#viec">Đề thi</a><a href="#viec">Việc Khác</a></div>
+                <div class="dm"><a href="#viec" data-service="Thiết kế PowerPoint">Thiết kế PowerPoint</a><a
+                        href="#viec" data-service="Rush Coursera">Rush Coursera</a><a href="#viec"
+                        data-service="Dịch thuật">Dịch thuật</a><a href="#viec" data-service="Viết nội dung">Viết nội
+                        dung</a><a href="#viec" data-service="Dựng video">Dựng video</a><a href="#viec"
+                        data-service="Việc khác">Việc khác</a></div>
             </div>
             <a href="#goi" id="n-goi">Gói</a>
             <a href="#tg" id="n-tg">Thời gian</a>
@@ -46,16 +49,22 @@
                         viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"
                         stroke-linejoin="round">
                         <path d="M6 9a6 6 0 1112 0c0 6 2 7 2 7H4s2-1 2-7zM10 20a2 2 0 004 0" />
-                    </svg><span class="notification-dot" aria-hidden="true"></span></button>
+                    </svg><span class="notification-dot" id="notificationDot" aria-hidden="true"></span><span
+                        class="notification-badge" id="notificationBadge" hidden>0</span></button>
                 <section class="notification-panel" id="notificationPanel" role="dialog" aria-label="Thông Báo" hidden>
-                    <h2>Thông Báo</h2>
-                    <div class="notification-tabs" role="tablist" aria-label="Lọc thông báo">
-                        <button type="button" class="notification-tab active" role="tab" aria-selected="true">Tất
-                            cả</button>
-                        <button type="button" class="notification-tab" role="tab" aria-selected="false">Hệ thống &amp;
-                            Studio</button>
+                    <div class="notification-head">
+                        <h2>Thông Báo</h2>
+                        <button type="button" class="notification-read-all" id="notificationMarkAllRead" hidden>Đánh dấu
+                            đã đọc</button>
                     </div>
-                    <article class="notification-item">
+                    <div class="notification-tabs" role="tablist" aria-label="Lọc thông báo">
+                        <button type="button" class="notification-tab active" data-notif-tab="all" role="tab"
+                            aria-selected="true">Tất cả</button>
+                        <button type="button" class="notification-tab" data-notif-tab="system" role="tab"
+                            aria-selected="false">Hệ thống &amp; Studio</button>
+                    </div>
+                    <div class="notification-list" id="notificationList"></div>
+                    <article class="notification-item" id="notificationWelcome">
                         <span class="notification-icon" aria-hidden="true"><svg viewBox="0 0 24 24">
                                 <path d="M3 10v4h4l5 4V6l-5 4H3zm12-1a4 4 0 010 6m2-9a7 7 0 010 12" />
                             </svg></span>
@@ -149,8 +158,8 @@
 
     <div class="hero">
         <h1>Giao việc, chọn hạn, nhận kết quả đúng giờ.</h1>
-        <p>Thiết kế slide, đề thi, dịch thuật, viết content, Rush Coursera. Đặt lịch trong hai phút, chúng tôi xác nhận
-            trong vòng hai giờ.</p>
+        <p>Thiết kế slide, dựng video, dịch thuật, viết content, Rush Coursera. Đặt lịch trong hai phút, chúng tôi xác
+            nhận trong vòng hai giờ.</p>
     </div>
     <div class="band" aria-label="Các công việc F4T Studio nhận làm">
         <div id="mq"></div>
@@ -178,6 +187,15 @@
                             placeholder="VD: Slide báo cáo quý 4"></div>
                     <div class="fl w"><label class="t" for="ds">Mô tả yêu cầu</label><textarea id="ds"
                             placeholder="Nội dung chính, số lượng, phong cách mong muốn, tài liệu tham khảo, coursera thì nhắn tài khoản mật khẩu gmail vào đây"></textarea>
+                    </div>
+                    <div class="fl w order-upload-field">
+                        <label class="t" for="orderInputFiles">Tài liệu đính kèm (tùy chọn)</label>
+                        <div class="order-upload-box">
+                            <input type="file" id="orderInputFiles" multiple>
+                            <small class="order-upload-hint" id="orderUploadHint">Chọn nhiều file tài liệu, đề bài,
+                                slide mẫu… (tối đa 15 MB / file). File sẽ được tải lên ngay khi bạn bấm Đặt lịch.</small>
+                            <div class="order-selected-files" id="orderSelectedFiles"></div>
+                        </div>
                     </div>
                 </div>
                 <label class="t">Tuỳ chọn thêm</label>
@@ -251,8 +269,11 @@
                 <a class="footer-cta" href="#viec">Bắt đầu đặt lịch <span aria-hidden="true">→</span></a>
             </div>
             <div class="footer-col">
-                <h3>Dịch vụ</h3><a href="#viec">Thiết kế PowerPoint</a><a href="#viec">Dịch thuật</a><a
-                    href="#viec">Viết nội dung</a><a href="#viec">Dựng video</a>
+                <h3>Dịch vụ</h3><a href="#viec" data-service="Thiết kế PowerPoint">Thiết kế PowerPoint</a><a
+                    href="#viec" data-service="Rush Coursera">Rush Coursera</a><a href="#viec"
+                    data-service="Dịch thuật">Dịch thuật</a><a href="#viec" data-service="Viết nội dung">Viết nội
+                    dung</a><a href="#viec" data-service="Dựng video">Dựng video</a><a href="#viec"
+                    data-service="Việc khác">Việc khác</a>
             </div>
             <div class="footer-col">
                 <h3>Hỗ trợ</h3><a href="#goi">Bảng giá</a><a href="#tg">Thời gian</a><a href="#lh">Liên hệ</a><button
@@ -263,8 +284,10 @@
                 <p>Để lại yêu cầu, chúng tôi sẽ phản hồi qua thông tin liên hệ bạn cung cấp.</p>
             </div>
         </div>
-        <div class="footer-bottom"><span>© <span id="footerYear">2026</span> F4T Studio. Bảo lưu mọi quyền.</span><a
-                href="#top">Lên đầu trang ↑</a></div>
+        <div class="footer-bottom"><span>© <span id="footerYear">2026</span> F4T Studio. Bảo lưu mọi quyền.</span>
+            <div class="footer-legal"><a href="/terms.html">Điều khoản sử dụng</a><a href="/privacy.html">Chính sách
+                    bảo mật</a><a href="#top">Lên đầu trang ↑</a></div>
+        </div>
     </footer>
 
     <div class="faq-widget" id="hd">
@@ -458,7 +481,7 @@
             <!-- ---- SET NEW PASSWORD ---- -->
             <div class="auth-panel" id="panelReset" hidden>
                 <h2 class="auth-title">Tạo mật khẩu mới</h2>
-                <p class="auth-sub">Liên kết chỉ dùng một lần và hết hạn sau 30 phút.</p>
+                <p class="auth-sub">Liên kết chỉ dùng một lần và hết hạn sau 24 giờ.</p>
                 <form id="resetForm" class="account-form" novalidate>
                     <input id="resetToken" type="hidden">
                     <label for="resetPassword">Mật khẩu mới</label>

@@ -9,9 +9,18 @@ const nodemailer = require('nodemailer');
 const webpush = require('web-push');
 const PRICING = require('./pricing-data.js');
 
+let S3Client, PutObjectCommand, GetObjectCommand, HeadObjectCommand, getSignedUrl;
+try {
+  ({ S3Client, PutObjectCommand, GetObjectCommand, HeadObjectCommand } = require('@aws-sdk/client-s3'));
+  ({ getSignedUrl } = require('@aws-sdk/s3-request-presigner'));
+} catch {
+  // Optional until `npm install` installs @aws-sdk/client-s3 and @aws-sdk/s3-request-presigner.
+}
+
 const ROOT = __dirname;
 loadEnv(path.join(ROOT, '.env'));
 const PROD = process.env.NODE_ENV === 'production';
+const TRUST_PROXY = PROD || String(process.env.TRUST_PROXY || '').toLowerCase() === 'true';
 const PORT = Number(process.env.PORT || 3002);
 const HOST = process.env.HOST || (PROD ? '0.0.0.0' : '127.0.0.1');
 const SESSION_SECRET = process.env.SESSION_SECRET || 'dev-only-change-this-session-secret-to-a-long-random-value';
@@ -31,12 +40,42 @@ const VAPID_PUBLIC_KEY = process.env.VAPID_PUBLIC_KEY || '';
 const VAPID_PRIVATE_KEY = process.env.VAPID_PRIVATE_KEY || '';
 const VAPID_SUBJECT = process.env.VAPID_SUBJECT || (ADMIN_EMAILS.size ? `mailto:${[...ADMIN_EMAILS][0]}` : 'mailto:admin@example.com');
 const PUSH_ENABLED = Boolean(VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY);
+const R2_ENDPOINT = (process.env.R2_ENDPOINT || '').trim().replace(/\/+$/, '');
+const R2_BUCKET = (process.env.R2_BUCKET || '').trim();
+const R2_ACCESS_KEY_ID = (process.env.R2_ACCESS_KEY_ID || '').trim();
+const R2_SECRET_ACCESS_KEY = (process.env.R2_SECRET_ACCESS_KEY || '').trim();
+const R2_CONFIGURED = Boolean(R2_ENDPOINT && R2_BUCKET && R2_ACCESS_KEY_ID && R2_SECRET_ACCESS_KEY);
+const R2_ENABLED = Boolean(R2_CONFIGURED && S3Client && getSignedUrl);
+const MAX_R2_FILE_SIZE_MB = Math.max(1, Math.min(500, Number(process.env.MAX_FILE_SIZE_MB || 50) || 50));
+const MAX_PG_FILE_SIZE_MB = Math.max(1, Math.min(50, Number(process.env.MAX_PG_FILE_SIZE_MB || 15) || 15));
+const MAX_FILE_SIZE_MB = R2_ENABLED ? MAX_R2_FILE_SIZE_MB : MAX_PG_FILE_SIZE_MB;
+const MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024;
+const PAYMENT_WEBHOOK_SECRET = (process.env.PAYMENT_WEBHOOK_SECRET || '').trim();
 
-const postgresConfig = DATABASE_URL ? { connectionString: DATABASE_URL } : {
-  host: process.env.PGHOST || '127.0.0.1', port: Number(process.env.PGPORT || 5432),
-  user: process.env.PGUSER || 'postgres', password: process.env.PGPASSWORD || '', database: process.env.PGDATABASE || 'f4t_studio'
-};
-if (!DATABASE_URL && !postgresConfig.password) throw new Error('Set PGPASSWORD or DATABASE_URL in .env to connect to PostgreSQL.');
+function shouldUsePostgresSsl(connectionString) {
+  if (!connectionString) return false;
+  const flag = String(process.env.PGSSL || '').toLowerCase();
+  if (flag === 'false') return false;
+  if (flag === 'true') return true;
+  try {
+    const parsed = new URL(connectionString);
+    const sslmode = (parsed.searchParams.get('sslmode') || '').toLowerCase();
+    if (sslmode === 'disable') return false;
+    if (['require', 'verify-ca', 'verify-full', 'prefer'].includes(sslmode)) return true;
+    if (['localhost', '127.0.0.1', '::1'].includes(parsed.hostname)) return false;
+    return parsed.hostname.includes('.');
+  } catch {
+    return PROD;
+  }
+}
+
+const postgresConfig = DATABASE_URL
+  ? { connectionString: DATABASE_URL, ...(shouldUsePostgresSsl(DATABASE_URL) ? { ssl: { rejectUnauthorized: false } } : {}) }
+  : {
+      host: process.env.PGHOST || '127.0.0.1', port: Number(process.env.PGPORT || 5432),
+      user: process.env.PGUSER || 'postgres', password: process.env.PGPASSWORD || '', database: process.env.PGDATABASE || 'f4t_studio'
+    };
+if ((PROD || require.main === module) && !DATABASE_URL && !postgresConfig.password) throw new Error('Set PGPASSWORD or DATABASE_URL in .env to connect to PostgreSQL.');
 if (PROD && (SESSION_SECRET.length < 32 || SESSION_SECRET.startsWith('dev-only') || SESSION_SECRET.startsWith('replace-with'))) throw new Error('Set a strong SESSION_SECRET in .env before production.');
 if (PROD) {
   let publicUrl;
@@ -57,9 +96,20 @@ if (!ADMIN_EMAILS.size) console.warn('WARNING: Admin access is disabled until st
 if (!(SMTP_HOST && SMTP_USER && SMTP_PASS)) console.warn('WARNING: Email notices will stay queued until SMTP_HOST, SMTP_USER, and SMTP_PASS are configured.');
 if (Boolean(VAPID_PUBLIC_KEY) !== Boolean(VAPID_PRIVATE_KEY)) console.warn('WARNING: Web Push needs both VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY.');
 if (!PUSH_ENABLED) console.warn('WARNING: Browser push is disabled until VAPID keys are configured.');
+if (R2_CONFIGURED && !(S3Client && getSignedUrl)) console.warn('WARNING: R2 is configured but @aws-sdk/client-s3 / @aws-sdk/s3-request-presigner are not installed. Run npm install.');
+if (!R2_ENABLED) console.info(`INFO: File uploads are stored in PostgreSQL (max ${MAX_FILE_SIZE_MB} MB/file) because R2_* is not configured.`);
+if (!PAYMENT_WEBHOOK_SECRET) console.warn('WARNING: Auto VietQR webhook verification is disabled until PAYMENT_WEBHOOK_SECRET is configured.');
 if (PUSH_ENABLED) webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
 
 const pool = new Pool({ ...postgresConfig, max: 10, idleTimeoutMillis: 30000, connectionTimeoutMillis: 5000 });
+const r2Client = R2_ENABLED ? new S3Client({
+  region: 'auto',
+  endpoint: R2_ENDPOINT,
+  credentials: { accessKeyId: R2_ACCESS_KEY_ID, secretAccessKey: R2_SECRET_ACCESS_KEY },
+  forcePathStyle: true,
+  requestChecksumCalculation: 'WHEN_REQUIRED',
+  responseChecksumValidation: 'WHEN_REQUIRED'
+}) : null;
 const mailTransport = SMTP_HOST && SMTP_USER && SMTP_PASS ? nodemailer.createTransport({
   host: SMTP_HOST, port: SMTP_PORT, secure: SMTP_SECURE,
   auth: { user: SMTP_USER, pass: SMTP_PASS },
@@ -278,6 +328,19 @@ function notifyCustomerOrderCompleted(email, customerName, order) {
   const html = `<div style="font-family:Arial,sans-serif;color:#20202a;max-width:620px;margin:auto"><h2>Đơn hàng đã hoàn thành</h2><p>Chào ${escapeHtml(customerName || 'bạn')},</p><p>F4T Studio đã hoàn thành đơn dịch vụ của bạn.</p><p><b>Mã đơn:</b> ${escapeHtml(order.id)}<br><b>Công việc:</b> ${escapeHtml(title)}</p><p>Cảm ơn bạn đã sử dụng dịch vụ của F4T Studio.</p></div>`;
   return { to: email, subject, text, html };
 }
+function notifyCustomerOrderQuoted(email, customerName, order, price, note) {
+  if (!email) return null;
+  const title = order.title || 'đơn dịch vụ';
+  const payUrl = `${APP_BASE_URL}/#profile?tab=pay`;
+  const noteLine = note ? `\nGhi chú từ studio: ${note}` : '';
+  const noteHtml = note ? `<p><b>Ghi chú từ studio:</b> ${escapeHtml(note)}</p>` : '';
+  return {
+    to: email,
+    subject: `[F4T Studio] Đã có báo giá cho đơn ${order.id}`,
+    text: `Chào ${customerName || 'bạn'},\n\nF4T Studio đã báo giá cho đơn ${order.id} (${title}): ${formatMoney(price)}.${noteLine}\nVui lòng mở mục Thanh toán để quét mã VietQR:\n${payUrl}`,
+    html: `<div style="font-family:Arial,sans-serif;color:#20202a;max-width:620px;margin:auto"><h2>Đã có báo giá đơn hàng</h2><p>Chào ${escapeHtml(customerName || 'bạn')},</p><p>F4T Studio đã gửi báo giá cho yêu cầu của bạn.</p><p><b>Mã đơn:</b> ${escapeHtml(order.id)}<br><b>Công việc:</b> ${escapeHtml(title)}<br><b>Chi phí:</b> ${escapeHtml(formatMoney(price))}</p>${noteHtml}<p><a href="${escapeHtml(payUrl)}" style="display:inline-block;padding:12px 18px;border-radius:9px;background:#8b75ff;color:#fff;text-decoration:none;font-weight:bold">Mở trang thanh toán</a></p></div>`
+  };
+}
 function sendPasswordResetEmail(email, customerName, rawToken) {
   const resetUrl = `${APP_BASE_URL}/#reset?token=${encodeURIComponent(rawToken)}`;
   const greeting = customerName || 'bạn';
@@ -309,18 +372,121 @@ async function bodyJson(req) {
   let body = ''; for await (const chunk of req) { body += chunk; if (body.length > 1_000_000) fail(413, 'Yêu cầu quá lớn.'); }
   if (!body) return {}; try { return JSON.parse(body); } catch { fail(400, 'Dữ liệu JSON không hợp lệ.'); }
 }
+async function bodyBinary(req, maxBytes) {
+  const declared = Number(req.headers['content-length']);
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    fail(413, `File vượt quá giới hạn ${Math.round(maxBytes / (1024 * 1024))} MB.`);
+  }
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      fail(413, `File vượt quá giới hạn ${Math.round(maxBytes / (1024 * 1024))} MB.`);
+    }
+    chunks.push(buf);
+  }
+  const combined = Buffer.concat(chunks);
+  if (!combined.length) fail(400, 'File rỗng không thể tải lên.');
+  return combined;
+}
+function parseOrderStorageKey(orderId, storageKey) {
+  const prefix = `orders/${orderId}/`;
+  if (!storageKey || !storageKey.startsWith(prefix) || storageKey.includes('..')) return null;
+  const rest = storageKey.slice(prefix.length);
+  const slash = rest.indexOf('/');
+  if (slash <= 0 || slash === rest.length - 1) return null;
+  const kind = rest.slice(0, slash);
+  if (!['input', 'draft', 'final'].includes(kind)) return null;
+  return { kind };
+}
+function isAdminUser(user) {
+  return Boolean(user && user.role === 'admin' && user.session_method === 'Google' && ADMIN_EMAILS.has(normalizeEmail(user.email)));
+}
 function requireUser(user) { if (!user) fail(401, 'Vui lòng đăng nhập để tiếp tục.'); }
-function requireAdmin(user) { requireUser(user); if (user.role !== 'admin' || user.session_method !== 'Google' || !ADMIN_EMAILS.has(normalizeEmail(user.email))) fail(403, 'Chỉ thành viên studio đăng nhập bằng Google đã xác minh mới được quản trị.'); }
+function requireAdmin(user) { requireUser(user); if (!isAdminUser(user)) fail(403, 'Chỉ thành viên studio đăng nhập bằng Google đã xác minh mới được quản trị.'); }
+async function requireOrderAccess(db, orderId, user) {
+  const result = await db.query('SELECT * FROM orders WHERE id=$1', [orderId]);
+  const order = result.rows[0];
+  if (!order) fail(404, 'Đơn không tồn tại.');
+  if (isAdminUser(user)) return { order, role: 'admin' };
+  if (order.user_id === user.id) return { order, role: 'customer' };
+  fail(403, 'Bạn không có quyền truy cập đơn hàng này.');
+}
+async function createUserNotification(db, userId, orderId, title, body) {
+  await db.query('INSERT INTO user_notifications(user_id,order_id,title,body) VALUES($1,$2,$3,$4)', [userId, orderId || null, String(title || '').slice(0, 180), String(body || '').slice(0, 800)]);
+}
 function orderPublic(row) {
   if (!row) return null;
   const payload = typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload;
   const iso = value => value ? new Date(value).toISOString() : null;
-  return { ...payload, id: row.id, status: row.status, paid: row.paid_at ? { method: 'Chuyển khoản QR (admin đã xác nhận)', at: iso(row.paid_at), amount: row.price } : null, paymentSubmittedAt: iso(row.payment_submitted_at), acceptedAt: iso(row.accepted_at), startedAt: iso(row.started_at), completedAt: iso(row.completed_at), cancelledAt: iso(row.cancelled_at), created: iso(row.created_at), customerEmail: row.customer_email, customerName: row.customer_name };
+  const price = row.price == null ? null : Number(row.price);
+  const paidMethod = row.payment_method === 'vietqr_auto' ? 'Chuyển khoản VietQR (tự động xác nhận)' : 'Chuyển khoản QR (admin đã xác nhận)';
+  return {
+    ...payload,
+    id: row.id,
+    price,
+    status: row.status,
+    quoteNote: row.quote_note || '',
+    cancelReason: row.cancel_reason || '',
+    quotedAt: iso(row.quoted_at),
+    paid: row.paid_at ? { method: paidMethod, at: iso(row.paid_at), amount: price } : null,
+    paymentSubmittedAt: iso(row.payment_submitted_at),
+    acceptedAt: iso(row.accepted_at),
+    startedAt: iso(row.started_at),
+    completedAt: iso(row.completed_at),
+    cancelledAt: iso(row.cancelled_at),
+    created: iso(row.created_at),
+    customerEmail: row.customer_email,
+    customerName: row.customer_name
+  };
+}
+function clientIp(req) {
+  if (TRUST_PROXY) {
+    const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    if (forwarded) return forwarded;
+    const realIp = String(req.headers['x-real-ip'] || '').trim();
+    if (realIp) return realIp;
+  }
+  return req.socket?.remoteAddress || 'unknown';
 }
 function rateLimit(req, bucket, limit) {
-  const key = `${bucket}:${req.socket.remoteAddress || 'unknown'}`, now = Date.now(); const item = rates.get(key) || { start: now, count: 0 };
+  const key = `${bucket}:${clientIp(req)}`, now = Date.now(); const item = rates.get(key) || { start: now, count: 0 };
   if (now - item.start > 15 * 60_000) { item.start = now; item.count = 0; }
   item.count++; rates.set(key, item); if (item.count > limit) fail(429, 'Thử lại sau ít phút.');
+}
+function sanitizeFileName(rawName) {
+  const base = path.posix.basename(String(rawName || '').replace(/\\/g, '/'));
+  const cleaned = base.replace(/[\x00-\x1f<>:"/\\|?*]+/g, '_').replace(/\s+/g, ' ').trim();
+  if (!cleaned || cleaned === '.' || cleaned === '..') return 'file';
+  return cleaned.slice(0, 150);
+}
+function contentDispositionAttachment(fileName) {
+  const safe = sanitizeFileName(fileName);
+  const asciiFallback = safe.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
+  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(safe)}`;
+}
+function extractWebhookSecret(req) {
+  const auth = String(req.headers.authorization || '').trim();
+  if (/^apikey\s+/i.test(auth)) return auth.replace(/^apikey\s+/i, '').trim();
+  const secureToken = String(req.headers['secure-token'] || '').trim();
+  if (secureToken) return secureToken;
+  return '';
+}
+function verifyWebhookAuth(req) {
+  if (!PAYMENT_WEBHOOK_SECRET) fail(503, 'Webhook thanh toán chưa được cấu hình.');
+  const provided = extractWebhookSecret(req);
+  if (!provided || !safeEqual(provided, PAYMENT_WEBHOOK_SECRET)) fail(401, 'Khóa xác thực webhook không hợp lệ.');
+}
+function extractOrderCodeFromPayment(content) {
+  const match = /(?:^|[^A-Z0-9])(F4T[A-F0-9]{8})(?:[^A-Z0-9]|$)/i.exec(String(content || ''));
+  return match ? match[1].toUpperCase() : null;
+}
+function normalizeWebhookTransactions(body) {
+  if (body && Array.isArray(body.data)) return body.data;
+  if (body && typeof body === 'object') return [body];
+  return [];
 }
 function hashPassword(password) { const salt = crypto.randomBytes(16); return `scrypt$${salt.toString('base64url')}$${crypto.scryptSync(password, salt, 64).toString('base64url')}`; }
 function verifyPassword(password, stored) {
@@ -347,12 +513,120 @@ async function verifyGoogleCredential(token) {
   return claims;
 }
 
+async function processWebhookTransaction(tx, defaultProvider) {
+  const provider = (tx.transferType !== undefined || tx.transferAmount !== undefined) ? 'sepay' : defaultProvider;
+  const externalId = String(tx.id ?? tx.tid ?? tx.referenceCode ?? '').trim().slice(0, 120);
+  if (!externalId) fail(400, 'Thiếu mã giao dịch trong webhook.');
+  if (tx.transferType != null && String(tx.transferType).toLowerCase() !== 'in') {
+    return { externalId, ignored: true, reason: 'outgoing' };
+  }
+  const amount = Math.round(Number(tx.transferAmount ?? tx.amount ?? 0));
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return { externalId, ignored: true, reason: 'non_positive_amount' };
+  }
+  const content = String(tx.content || tx.description || tx.code || '').trim().slice(0, 1000);
+  const orderId = extractOrderCodeFromPayment(content);
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const inserted = await client.query(
+      `INSERT INTO payment_webhook_events(provider,external_id,order_id,amount,content,processed,raw_payload)
+       VALUES($1,$2,NULL,$3,$4,FALSE,$5::jsonb)
+       ON CONFLICT(provider,external_id) DO NOTHING RETURNING id`,
+      [provider, externalId, amount, content, JSON.stringify(tx)]
+    );
+    if (!inserted.rowCount) {
+      await client.query('COMMIT');
+      return { externalId, orderId, duplicate: true, approved: false };
+    }
+    const eventId = inserted.rows[0].id;
+    let approved = false;
+    let matched = false;
+    if (orderId) {
+      const orderRes = await client.query(
+        `SELECT o.*, u.email AS customer_email, u.name AS customer_name
+         FROM orders o JOIN users u ON u.id=o.user_id WHERE o.id=$1 FOR UPDATE OF o`,
+        [orderId]
+      );
+      const order = orderRes.rows[0];
+      if (order) {
+        matched = true;
+        await client.query('UPDATE payment_webhook_events SET order_id=$2 WHERE id=$1', [eventId, order.id]);
+        if (['awaiting_payment', 'awaiting_review'].includes(order.status) && order.price != null && amount >= Number(order.price)) {
+          await client.query(`UPDATE orders SET status='ready',paid_at=NOW(),updated_at=NOW() WHERE id=$1`, [order.id]);
+          await client.query(
+            `INSERT INTO payments(order_id,amount,method,status,transfer_reference,verified_at)
+             VALUES($1,$2,'vietqr_auto','verified',$3,NOW())
+             ON CONFLICT(order_id) DO UPDATE SET status='verified',method='vietqr_auto',transfer_reference=EXCLUDED.transfer_reference,verified_at=NOW()`,
+            [order.id, Number(order.price), externalId]
+          );
+          await client.query('UPDATE payment_webhook_events SET processed=TRUE WHERE id=$1', [eventId]);
+          await createUserNotification(
+            client,
+            order.user_id,
+            order.id,
+            `Đã nhận thanh toán đơn ${order.id}`,
+            `Hệ thống đã tự động xác nhận chuyển khoản ${formatMoney(amount)} cho đơn "${order.title}". Đơn đang chờ studio tiếp nhận.`
+          );
+          await enqueueAdminPush(client, 'payment-auto:' + order.id, {
+            title: `F4T Studio · Đã nhận tiền ${order.id}`,
+            body: `Khách vừa chuyển khoản đủ (${formatMoney(amount)}) · Sẵn sàng nhận đơn "${order.title}"`,
+            url: '/#profile?tab=admin',
+            tag: 'payment-' + order.id
+          });
+          approved = true;
+        }
+      }
+    }
+    await client.query('COMMIT');
+    return { externalId, orderId, matched, approved, duplicate: false };
+  } catch (error) {
+    try { await client.query('ROLLBACK'); } catch {}
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 async function api(req, res, url) {
   if (url.pathname === '/api/health' && req.method === 'GET') {
     await pool.query('SELECT 1'); return json(res, 200, { ok: true, service: 'f4t-studio', database: 'postgresql' });
   }
-  if (url.pathname === '/api/config' && req.method === 'GET') return json(res, 200, { googleClientId: GOOGLE_CLIENT_ID, payment: BANK });
+  if (url.pathname === '/api/config' && req.method === 'GET') {
+    return json(res, 200, {
+      googleClientId: GOOGLE_CLIENT_ID,
+      payment: BANK,
+      maxFileSizeMb: MAX_FILE_SIZE_MB,
+      r2Enabled: R2_ENABLED,
+      fileStorageMode: R2_ENABLED ? 'r2' : 'pg'
+    });
+  }
   if (url.pathname === '/api/push/config' && req.method === 'GET') return json(res, 200, { enabled: PUSH_ENABLED, publicKey: PUSH_ENABLED ? VAPID_PUBLIC_KEY : '' });
+  if (url.pathname === '/api/availability' && req.method === 'GET') {
+    const activeOrders = await pool.query("SELECT payload FROM orders WHERE status NOT IN ('cancelled','done')");
+    const ranges = [];
+    for (const row of activeOrders.rows) {
+      const p = typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload;
+      if (!p || !p.d1 || !p.h1 || !p.d2 || !p.h2) continue;
+      try {
+        const start = parseVietnamSlot(p.d1, p.h1, 'Lịch hiện có');
+        const due = parseVietnamSlot(p.d2, p.h2, 'Hạn giao hiện có');
+        ranges.push({ d1: start.date, h1: start.time, d2: due.date, h2: due.time, startMs: start.timestamp, dueMs: due.timestamp });
+      } catch {}
+    }
+    return json(res, 200, { ranges });
+  }
+  if (url.pathname === '/api/webhooks/payment' && req.method === 'POST') {
+    verifyWebhookAuth(req);
+    const b = await bodyJson(req);
+    const transactions = normalizeWebhookTransactions(b);
+    if (!transactions.length) fail(400, 'Không có dữ liệu giao dịch trong webhook.');
+    const defaultProvider = req.headers['secure-token'] ? 'casso' : 'sepay';
+    const results = [];
+    for (const tx of transactions) results.push(await processWebhookTransaction(tx, defaultProvider));
+    const first = results[0] || {};
+    return json(res, 200, { ok: true, results, approved: Boolean(first.approved), duplicate: Boolean(first.duplicate), orderId: first.orderId || null });
+  }
   const user = await sessionUser(req);
   if (url.pathname === '/api/auth/me' && req.method === 'GET') return json(res, 200, { user: publicUser(user) });
 
@@ -489,8 +763,36 @@ async function api(req, res, url) {
     } catch (error) { try { await client.query('ROLLBACK'); } catch {} throw error; } finally { client.release(); }
   }
 
+  if (url.pathname === '/api/notifications' && req.method === 'GET') {
+    requireUser(user);
+    const listRes = await pool.query(
+      'SELECT id,order_id,title,body,is_read,created_at FROM user_notifications WHERE user_id=$1 ORDER BY id DESC LIMIT 30',
+      [user.id]
+    );
+    const countRes = await pool.query('SELECT COUNT(*)::int AS unread_count FROM user_notifications WHERE user_id=$1 AND is_read=FALSE', [user.id]);
+    return json(res, 200, { notifications: listRes.rows, unreadCount: Number(countRes.rows[0]?.unread_count || 0) });
+  }
+  if (url.pathname === '/api/notifications/read' && req.method === 'POST') {
+    requireUser(user);
+    const b = await bodyJson(req);
+    if (b.id != null) {
+      const notifId = Number(b.id);
+      if (!Number.isSafeInteger(notifId) || notifId <= 0) fail(400, 'Mã thông báo không hợp lệ.');
+      await pool.query('UPDATE user_notifications SET is_read=TRUE WHERE id=$1 AND user_id=$2', [notifId, user.id]);
+    } else {
+      await pool.query('UPDATE user_notifications SET is_read=TRUE WHERE user_id=$1 AND is_read=FALSE', [user.id]);
+    }
+    return json(res, 200, { ok: true });
+  }
+
   if (url.pathname === '/api/orders' && req.method === 'GET') {
-    requireUser(user); const result = await pool.query('SELECT * FROM orders WHERE user_id=$1 ORDER BY created_at DESC', [user.id]);
+    requireUser(user);
+    const result = await pool.query(
+      `SELECT o.*, p.method AS payment_method
+       FROM orders o LEFT JOIN payments p ON p.order_id=o.id
+       WHERE o.user_id=$1 ORDER BY o.created_at DESC`,
+      [user.id]
+    );
     return json(res, 200, { orders: result.rows.map(orderPublic) });
   }
   if (url.pathname === '/api/orders' && req.method === 'POST') {
@@ -576,11 +878,239 @@ async function api(req, res, url) {
       await client.query('COMMIT'); return json(res, 200, { order: orderPublic(result.rows[0]) });
     } catch (error) { try { await client.query('ROLLBACK'); } catch {} throw error; } finally { client.release(); }
   }
+  const messagesMatch = url.pathname.match(/^\/api\/orders\/([^/]+)\/messages$/);
+  if (messagesMatch && req.method === 'GET') {
+    requireUser(user);
+    const id = decodeURIComponent(messagesMatch[1]);
+    await requireOrderAccess(pool, id, user);
+    const result = await pool.query(
+      `SELECT m.id, m.order_id, m.user_id, m.sender_role, m.body, m.created_at, u.name AS sender_name
+       FROM order_messages m JOIN users u ON u.id=m.user_id
+       WHERE m.order_id=$1 ORDER BY m.id ASC LIMIT 200`,
+      [id]
+    );
+    return json(res, 200, { messages: result.rows });
+  }
+  if (messagesMatch && req.method === 'POST') {
+    requireUser(user);
+    const id = decodeURIComponent(messagesMatch[1]);
+    const b = await bodyJson(req), body = String(b.body || '').trim();
+    if (!body || body.length > 4000) fail(400, 'Nội dung tin nhắn cần từ 1 đến 4.000 ký tự.');
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { order, role: senderRole } = await requireOrderAccess(client, id, user);
+      const inserted = await client.query(
+        'INSERT INTO order_messages(order_id,user_id,sender_role,body) VALUES($1,$2,$3,$4) RETURNING *',
+        [order.id, user.id, senderRole, body]
+      );
+      const message = { ...inserted.rows[0], sender_name: user.name };
+      if (senderRole === 'admin') {
+        await createUserNotification(
+          client,
+          order.user_id,
+          order.id,
+          `Tin nhắn mới về đơn ${order.id}`,
+          body.slice(0, 140)
+        );
+      } else {
+        await enqueueAdminPush(client, 'msg:' + message.id, {
+          title: `F4T Studio · Tin nhắn mới (${order.id})`,
+          body: `${user.name}: ${body.slice(0, 100)}`,
+          url: '/#profile?tab=admin',
+          tag: 'msg-' + order.id
+        });
+      }
+      await client.query('COMMIT');
+      return json(res, 201, { message });
+    } catch (error) { try { await client.query('ROLLBACK'); } catch {} throw error; } finally { client.release(); }
+  }
+
+  const filesPresignMatch = url.pathname.match(/^\/api\/orders\/([^/]+)\/files\/presign$/);
+  if (filesPresignMatch && req.method === 'POST') {
+    requireUser(user);
+    const id = decodeURIComponent(filesPresignMatch[1]);
+    const b = await bodyJson(req);
+    const { order, role: uploaderRole } = await requireOrderAccess(pool, id, user);
+    if (order.status === 'cancelled') fail(409, 'Không thể tải file lên đơn đã hủy.');
+    const kind = String(b.kind || (uploaderRole === 'admin' ? 'draft' : 'input')).trim();
+    if (uploaderRole === 'customer' && kind !== 'input') fail(403, 'Khách hàng chỉ được tải lên tài liệu đầu vào.');
+    if (uploaderRole === 'admin' && !['draft', 'final'].includes(kind)) fail(400, 'Loại file admin không hợp lệ.');
+    const fileName = sanitizeFileName(b.fileName);
+    const fileSize = Number(b.fileSize);
+    if (!Number.isSafeInteger(fileSize) || fileSize <= 0 || fileSize > MAX_FILE_SIZE_BYTES) {
+      fail(400, `Kích thước file không hợp lệ (tối đa ${MAX_FILE_SIZE_MB} MB).`);
+    }
+    const mimeType = String(b.mimeType || 'application/octet-stream').trim().slice(0, 120) || 'application/octet-stream';
+    const storageKey = `orders/${order.id}/${kind}/${crypto.randomUUID()}-${fileName}`;
+    if (R2_ENABLED && r2Client) {
+      const command = new PutObjectCommand({ Bucket: R2_BUCKET, Key: storageKey, ContentType: mimeType });
+      const uploadUrl = await getSignedUrl(r2Client, command, { expiresIn: 300 });
+      return json(res, 200, { storageMode: 'r2', uploadUrl, storageKey, mimeType, fileName, kind, expiresIn: 300 });
+    }
+    const uploadUrl = `/api/orders/${encodeURIComponent(order.id)}/files/upload?storageKey=${encodeURIComponent(storageKey)}`;
+    return json(res, 200, { storageMode: 'pg', uploadUrl, storageKey, mimeType, fileName, kind, expiresIn: 300 });
+  }
+
+  const filesUploadMatch = url.pathname.match(/^\/api\/orders\/([^/]+)\/files\/upload$/);
+  if (filesUploadMatch && req.method === 'PUT') {
+    requireUser(user);
+    const id = decodeURIComponent(filesUploadMatch[1]);
+    const storageKey = String(url.searchParams.get('storageKey') || '').trim();
+    const { order, role: uploaderRole } = await requireOrderAccess(pool, id, user);
+    if (order.status === 'cancelled') fail(409, 'Không thể tải file lên đơn đã hủy.');
+    const parsedKey = parseOrderStorageKey(order.id, storageKey);
+    if (!parsedKey) fail(400, 'Khóa lưu trữ file không hợp lệ.');
+    if (uploaderRole === 'customer' && parsedKey.kind !== 'input') fail(403, 'Khách hàng chỉ được tải lên tài liệu đầu vào.');
+    if (uploaderRole === 'admin' && !['draft', 'final'].includes(parsedKey.kind)) fail(400, 'Loại file admin không hợp lệ.');
+    const data = await bodyBinary(req, MAX_FILE_SIZE_BYTES);
+    await pool.query(
+      `INSERT INTO order_file_blobs(storage_key,order_id,data) VALUES($1,$2,$3)
+       ON CONFLICT(storage_key) DO UPDATE SET data=EXCLUDED.data`,
+      [storageKey, order.id, data]
+    );
+    return json(res, 200, { ok: true, storageKey, byteSize: data.length });
+  }
+
+  const filesConfirmMatch = url.pathname.match(/^\/api\/orders\/([^/]+)\/files\/confirm$/);
+  if (filesConfirmMatch && req.method === 'POST') {
+    requireUser(user);
+    const id = decodeURIComponent(filesConfirmMatch[1]);
+    const b = await bodyJson(req);
+    const storageKey = String(b.storageKey || '').trim();
+    const fileName = sanitizeFileName(b.fileName);
+    const fileSize = Number(b.fileSize);
+    const mimeType = String(b.mimeType || 'application/octet-stream').trim().slice(0, 120) || 'application/octet-stream';
+    const { order, role: uploaderRole } = await requireOrderAccess(pool, id, user);
+    const kind = String(b.kind || (uploaderRole === 'admin' ? 'draft' : 'input')).trim();
+    if (uploaderRole === 'customer' && kind !== 'input') fail(403, 'Khách hàng chỉ được gửi tài liệu đầu vào.');
+    if (uploaderRole === 'admin' && !['draft', 'final'].includes(kind)) fail(400, 'Loại file admin không hợp lệ.');
+    if (!storageKey.startsWith(`orders/${order.id}/${kind}/`) || storageKey.includes('..')) fail(400, 'Khóa lưu trữ file không hợp lệ.');
+    if (!Number.isSafeInteger(fileSize) || fileSize <= 0 || fileSize > MAX_FILE_SIZE_BYTES) {
+      fail(400, `Kích thước file không hợp lệ (tối đa ${MAX_FILE_SIZE_MB} MB).`);
+    }
+    let verifiedSize = fileSize;
+    if (R2_ENABLED && r2Client) {
+      let head;
+      try {
+        head = await r2Client.send(new HeadObjectCommand({ Bucket: R2_BUCKET, Key: storageKey }));
+      } catch {
+        fail(400, 'Chưa tìm thấy file trên máy chủ lưu trữ. Hãy thử tải lên lại.');
+      }
+      verifiedSize = Number(head?.ContentLength || fileSize);
+    } else {
+      const blobCheck = await pool.query(
+        'SELECT octet_length(data)::bigint AS byte_size FROM order_file_blobs WHERE storage_key=$1 AND order_id=$2',
+        [storageKey, order.id]
+      );
+      if (!blobCheck.rowCount) fail(400, 'Chưa tìm thấy dữ liệu file đã tải lên. Hãy thử tải lại.');
+      verifiedSize = Number(blobCheck.rows[0].byte_size);
+    }
+    if (!Number.isFinite(verifiedSize) || verifiedSize <= 0 || verifiedSize > MAX_FILE_SIZE_BYTES) {
+      fail(400, `File vượt quá giới hạn ${MAX_FILE_SIZE_MB} MB.`);
+    }
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const inserted = await client.query(
+        `INSERT INTO order_files(order_id,uploaded_by,uploader_role,kind,file_name,file_size,mime_type,storage_key)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+        [order.id, user.id, uploaderRole, kind, fileName, verifiedSize, mimeType, storageKey]
+      );
+      if (uploaderRole === 'admin') {
+        const label = kind === 'final' ? 'Thành phẩm' : 'Bản nháp';
+        await createUserNotification(
+          client,
+          order.user_id,
+          order.id,
+          `Có file ${label.toLowerCase()} cho đơn ${order.id}`,
+          `Studio vừa tải lên ${label.toLowerCase()}: ${fileName}`
+        );
+      }
+      await client.query('COMMIT');
+      return json(res, 201, { file: { ...inserted.rows[0], uploader_name: user.name } });
+    } catch (error) { try { await client.query('ROLLBACK'); } catch {} throw error; } finally { client.release(); }
+  }
+
+  const fileDownloadMatch = url.pathname.match(/^\/api\/orders\/([^/]+)\/files\/(\d+)\/download$/);
+  if (fileDownloadMatch && req.method === 'GET') {
+    requireUser(user);
+    const id = decodeURIComponent(fileDownloadMatch[1]);
+    const fileId = Number(fileDownloadMatch[2]);
+    await requireOrderAccess(pool, id, user);
+    const result = await pool.query(
+      `SELECT f.file_name, f.mime_type, b.data
+       FROM order_files f JOIN order_file_blobs b ON b.storage_key=f.storage_key
+       WHERE f.order_id=$1 AND f.id=$2`,
+      [id, fileId]
+    );
+    const row = result.rows[0];
+    if (!row) fail(404, 'Không tìm thấy tệp tin này.');
+    const data = Buffer.isBuffer(row.data) ? row.data : Buffer.from(row.data);
+    res.writeHead(200, {
+      'Content-Type': row.mime_type || 'application/octet-stream',
+      'Content-Length': data.length,
+      'Content-Disposition': contentDispositionAttachment(row.file_name),
+      'Cache-Control': 'private, no-store',
+      'X-Content-Type-Options': 'nosniff'
+    });
+    return res.end(data);
+  }
+
+  const filesListMatch = url.pathname.match(/^\/api\/orders\/([^/]+)\/files$/);
+  if (filesListMatch && req.method === 'GET') {
+    requireUser(user);
+    const id = decodeURIComponent(filesListMatch[1]);
+    await requireOrderAccess(pool, id, user);
+    const result = await pool.query(
+      `SELECT f.*, u.name AS uploader_name,
+         EXISTS (SELECT 1 FROM order_file_blobs b WHERE b.storage_key=f.storage_key) AS has_pg_blob
+       FROM order_files f JOIN users u ON u.id=f.uploaded_by
+       WHERE f.order_id=$1 ORDER BY f.created_at DESC, f.id DESC`,
+      [id]
+    );
+    const filesWithUrls = await Promise.all(result.rows.map(async row => {
+      let downloadUrl = null;
+      if (row.has_pg_blob) {
+        downloadUrl = `/api/orders/${encodeURIComponent(row.order_id)}/files/${encodeURIComponent(row.id)}/download`;
+      } else if (R2_ENABLED && r2Client) {
+        downloadUrl = await getSignedUrl(
+          r2Client,
+          new GetObjectCommand({
+            Bucket: R2_BUCKET,
+            Key: row.storage_key,
+            ResponseContentDisposition: contentDispositionAttachment(row.file_name)
+          }),
+          { expiresIn: 600 }
+        );
+      }
+      return {
+        id: row.id,
+        order_id: row.order_id,
+        uploader_role: row.uploader_role,
+        uploader_name: row.uploader_name,
+        kind: row.kind,
+        file_name: row.file_name,
+        file_size: Number(row.file_size),
+        mime_type: row.mime_type,
+        created_at: row.created_at,
+        downloadUrl
+      };
+    }));
+    return json(res, 200, { files: filesWithUrls });
+  }
+
   if (url.pathname === '/api/admin/orders' && req.method === 'GET') {
     requireAdmin(user); const status = url.searchParams.get('status') || '', q = (url.searchParams.get('q') || '').trim();
-    const result = await pool.query(`SELECT o.*,u.email AS customer_email,u.name AS customer_name FROM orders o JOIN users u ON u.id=o.user_id
-      WHERE ($1='' OR o.status=$1) AND ($2='' OR CONCAT_WS(' ',o.id,o.title,u.email,u.name,o.service) ILIKE $3)
-      ORDER BY o.created_at DESC`, [status, q, `%${q}%`]);
+    const result = await pool.query(
+      `SELECT o.*, u.email AS customer_email, u.name AS customer_name, p.method AS payment_method
+       FROM orders o
+       JOIN users u ON u.id=o.user_id
+       LEFT JOIN payments p ON p.order_id=o.id
+       WHERE ($1='' OR o.status=$1) AND ($2='' OR CONCAT_WS(' ',o.id,o.title,u.email,u.name,o.service) ILIKE $3)
+       ORDER BY o.created_at DESC`,
+      [status, q, `%${q}%`]
+    );
     return json(res, 200, { orders: result.rows.map(orderPublic) });
   }
   if (url.pathname === '/api/admin/notifications/status' && req.method === 'GET') {
@@ -601,6 +1131,84 @@ async function api(req, res, url) {
     await pool.query('DELETE FROM push_subscriptions WHERE endpoint=$1 AND user_id=$2', [endpoint,user.id]);
     return json(res, 200, { ok: true });
   }
+  const quoteMatch = url.pathname.match(/^\/api\/admin\/orders\/([^/]+)\/quote$/);
+  if (quoteMatch && req.method === 'POST') {
+    requireAdmin(user);
+    const id = decodeURIComponent(quoteMatch[1]), b = await bodyJson(req);
+    const price = Number(b.price), note = String(b.note || '').trim().slice(0, 1000);
+    if (!Number.isSafeInteger(price) || price <= 0 || price > 1_000_000_000) fail(400, 'Giá báo phải là số nguyên dương hợp lệ (VNĐ).');
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const found = await client.query(
+        `SELECT o.*, u.email AS customer_email, u.name AS customer_name
+         FROM orders o JOIN users u ON u.id=o.user_id WHERE o.id=$1 FOR UPDATE OF o`,
+        [id]
+      );
+      const existing = found.rows[0];
+      if (!existing) { await client.query('ROLLBACK'); fail(404, 'Đơn không tồn tại.'); }
+      if (existing.status !== 'quote') { await client.query('ROLLBACK'); fail(409, 'Chỉ báo giá được cho đơn đang ở trạng thái chờ báo giá.'); }
+      const updated = await client.query(
+        `UPDATE orders SET price=$1,quote_note=$2,quoted_at=NOW(),status='awaiting_payment',updated_at=NOW()
+         WHERE id=$3 RETURNING *`,
+        [price, note, id]
+      );
+      await client.query(
+        `INSERT INTO payments(order_id,amount,method,status,transfer_reference)
+         VALUES($1,$2,'vietqr_transfer','pending',$1)
+         ON CONFLICT(order_id) DO UPDATE SET amount=EXCLUDED.amount,status='pending',method='vietqr_transfer',transfer_reference=$1`,
+        [id, price]
+      );
+      await createUserNotification(
+        client,
+        existing.user_id,
+        id,
+        `Đã có báo giá đơn ${id}`,
+        `Studio đã báo giá ${formatMoney(price)} cho đơn "${existing.title}".${note ? ' Ghi chú: ' + note : ''} Hãy vào mục Thanh toán để quét QR.`
+      );
+      await enqueueEmail(client, `quote-order:${id}:${price}`, notifyCustomerOrderQuoted(existing.customer_email, existing.customer_name, updated.rows[0], price, note));
+      await client.query('COMMIT');
+      return json(res, 200, { order: orderPublic({ ...updated.rows[0], customer_email: existing.customer_email, customer_name: existing.customer_name }) });
+    } catch (error) { try { await client.query('ROLLBACK'); } catch {} throw error; } finally { client.release(); }
+  }
+
+  const adminCancelMatch = url.pathname.match(/^\/api\/admin\/orders\/([^/]+)\/cancel$/);
+  if (adminCancelMatch && req.method === 'POST') {
+    requireAdmin(user);
+    const id = decodeURIComponent(adminCancelMatch[1]), b = await bodyJson(req);
+    const reason = String(b.reason || '').trim().slice(0, 500);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const found = await client.query(
+        `SELECT o.*, u.email AS customer_email, u.name AS customer_name
+         FROM orders o JOIN users u ON u.id=o.user_id WHERE o.id=$1 FOR UPDATE OF o`,
+        [id]
+      );
+      const existing = found.rows[0];
+      if (!existing) { await client.query('ROLLBACK'); fail(404, 'Đơn không tồn tại.'); }
+      if (existing.status === 'done' || existing.status === 'cancelled') {
+        await client.query('ROLLBACK'); fail(409, 'Không thể hủy đơn đã hoàn thành hoặc đã hủy.');
+      }
+      const updated = await client.query(
+        `UPDATE orders SET status='cancelled',cancel_reason=$2,cancelled_at=NOW(),updated_at=NOW()
+         WHERE id=$1 RETURNING *`,
+        [id, reason]
+      );
+      await client.query("UPDATE payments SET status='cancelled' WHERE order_id=$1 AND status IN ('pending','reported')", [id]);
+      await client.query('UPDATE order_slot_reservations SET active=FALSE WHERE order_id=$1', [id]);
+      await createUserNotification(
+        client,
+        existing.user_id,
+        id,
+        `Đơn ${id} đã được hủy`,
+        `Đơn "${existing.title}" đã bị hủy bởi studio.${reason ? ' Lý do: ' + reason : ''}`
+      );
+      await client.query('COMMIT');
+      return json(res, 200, { order: orderPublic({ ...updated.rows[0], customer_email: existing.customer_email, customer_name: existing.customer_name }) });
+    } catch (error) { try { await client.query('ROLLBACK'); } catch {} throw error; } finally { client.release(); }
+  }
+
   const transitionMatch = url.pathname.match(/^\/api\/admin\/orders\/([^/]+)\/transition$/);
   if (transitionMatch && req.method === 'POST') {
     requireAdmin(user); const b = await bodyJson(req), next = String(b.status || ''), id = decodeURIComponent(transitionMatch[1]);
@@ -619,12 +1227,19 @@ async function api(req, res, url) {
         const found = await client.query('SELECT id FROM orders WHERE id=$1', [id]); await client.query('ROLLBACK');
         if (!found.rowCount) fail(404, 'Đơn không tồn tại.'); fail(409, 'Trạng thái đơn vừa thay đổi. Tải lại bảng quản trị.');
       }
-      const completedCustomer = next === 'done'
-        ? (await client.query('SELECT u.email,u.name FROM users u JOIN orders o ON o.user_id=u.id WHERE o.id=$1', [id])).rows[0]
-        : null;
+      const customerRow = (await client.query('SELECT u.id,u.email,u.name FROM users u JOIN orders o ON o.user_id=u.id WHERE o.id=$1', [id])).rows[0];
       if (next === 'ready') await client.query(`UPDATE payments SET status='verified',verified_at=NOW() WHERE order_id=$1`, [id]);
       if (next === 'done') await client.query('UPDATE order_slot_reservations SET active=FALSE WHERE order_id=$1', [id]);
-      if (next === 'done' && completedCustomer) await enqueueEmail(client, 'completed-order:' + id, notifyCustomerOrderCompleted(completedCustomer.email, completedCustomer.name, result.rows[0]));
+      if (next === 'done' && customerRow) await enqueueEmail(client, 'completed-order:' + id, notifyCustomerOrderCompleted(customerRow.email, customerRow.name, result.rows[0]));
+      if (customerRow) {
+        const notifText = {
+          ready: [`Thanh toán đơn ${id} đã được duyệt`, `Admin đã xác nhận thanh toán cho đơn "${result.rows[0].title}".`],
+          accepted: [`Studio đã nhận đơn ${id}`, `Đơn "${result.rows[0].title}" đã được tiếp nhận.`],
+          in_progress: [`Đơn ${id} đang được thực hiện`, `Studio đã bắt đầu thực hiện đơn "${result.rows[0].title}".`],
+          done: [`Đơn ${id} đã hoàn thành`, `Đơn "${result.rows[0].title}" đã hoàn thành. Hãy vào Lịch sử để kiểm tra và tải thành phẩm.`]
+        }[next];
+        if (notifText) await createUserNotification(client, customerRow.id, id, notifText[0], notifText[1]);
+      }
       await client.query('COMMIT');
       return json(res, 200, { order: orderPublic(result.rows[0]) });
     } catch (error) { try { await client.query('ROLLBACK'); } catch {} throw error; } finally { client.release(); }
@@ -632,7 +1247,7 @@ async function api(req, res, url) {
   fail(404, 'Không tìm thấy API này.');
 }
 
-const files = { '/': ['index.html', 'text/html; charset=utf-8'], '/index.html': ['index.html', 'text/html; charset=utf-8'], '/script.js': ['script.js', 'text/javascript; charset=utf-8'], '/pricing-data.js': ['pricing-data.js', 'text/javascript; charset=utf-8'], '/chatbot.js': ['chatbot.js', 'text/javascript; charset=utf-8'], '/google-config.js': ['google-config.js', 'text/javascript; charset=utf-8'], '/service-worker.js': ['service-worker.js', 'text/javascript; charset=utf-8'], '/style.css': ['style.css', 'text/css; charset=utf-8'], '/assets/bank-qr.png': ['assets/bank-qr.png', 'image/png'] };
+const files = { '/': ['index.html', 'text/html; charset=utf-8'], '/index.html': ['index.html', 'text/html; charset=utf-8'], '/privacy.html': ['privacy.html', 'text/html; charset=utf-8'], '/terms.html': ['terms.html', 'text/html; charset=utf-8'], '/script.js': ['script.js', 'text/javascript; charset=utf-8'], '/pricing-data.js': ['pricing-data.js', 'text/javascript; charset=utf-8'], '/chatbot.js': ['chatbot.js', 'text/javascript; charset=utf-8'], '/google-config.js': ['google-config.js', 'text/javascript; charset=utf-8'], '/service-worker.js': ['service-worker.js', 'text/javascript; charset=utf-8'], '/style.css': ['style.css', 'text/css; charset=utf-8'], '/assets/bank-qr.png': ['assets/bank-qr.png', 'image/png'] };
 function isAllowedOrigin(origin) {
   if (!origin) return false;
   if (WEB_ORIGINS.has(origin.replace(/\/+$/, ''))) return true;
@@ -648,7 +1263,7 @@ const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     if (req.method === 'OPTIONS' && url.pathname.startsWith('/api/')) {
       if (!isAllowedOrigin(origin)) { res.writeHead(403); return res.end(); }
-      res.writeHead(204, { 'Access-Control-Allow-Methods': 'GET,POST,PATCH,OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Max-Age': '600' }); return res.end();
+      res.writeHead(204, { 'Access-Control-Allow-Methods': 'GET,POST,PUT,PATCH,OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Max-Age': '600' }); return res.end();
     }
     if (url.pathname.startsWith('/api/')) return await api(req, res, url);
     const file = files[url.pathname]; if (!file || (req.method !== 'GET' && req.method !== 'HEAD')) { res.writeHead(404); return res.end('Not found'); }
@@ -673,6 +1288,9 @@ async function start() {
     pool.query('DELETE FROM email_verification_tokens WHERE expires_at < $1', [Date.now()]).catch(error => console.error('Email verification token cleanup failed:', error.message));
     pool.query("DELETE FROM email_outbox WHERE status='sent' AND sent_at<NOW()-INTERVAL '90 days'").catch(error => console.error('Email outbox cleanup failed:', error.message));
     pool.query("DELETE FROM push_outbox WHERE status='sent' AND sent_at<NOW()-INTERVAL '90 days'").catch(error => console.error('Push outbox cleanup failed:', error.message));
+    pool.query("DELETE FROM order_file_blobs b WHERE b.created_at < NOW() - INTERVAL '2 hours' AND NOT EXISTS (SELECT 1 FROM order_files f WHERE f.storage_key = b.storage_key)").catch(error => console.error('Orphan blob cleanup failed:', error.message));
+    const cutoff = Date.now() - 15 * 60_000;
+    for (const [k, v] of rates) { if (v.start < cutoff) rates.delete(k); }
   }, 60 * 60_000).unref();
   server.on('error', error => {
     if (error.code === 'EADDRINUSE') console.error(`Cổng ${PORT} đang được sử dụng. Dùng http://${HOST}:${PORT} nếu backend cũ đang chạy, hoặc dừng tiến trình cũ trước.`);
@@ -687,5 +1305,25 @@ async function shutdown() {
   if (pushOutboxTimer) clearInterval(pushOutboxTimer);
   server.close(async () => { await pool.end(); process.exit(0); });
 }
-process.on('SIGINT', shutdown); process.on('SIGTERM', shutdown);
-start().catch(async error => { console.error('Không kết nối hoặc khởi tạo được PostgreSQL:', error.message); await pool.end(); process.exitCode = 1; });
+if (require.main === module) {
+  process.on('SIGINT', shutdown); process.on('SIGTERM', shutdown);
+  start().catch(async error => { console.error('Không kết nối hoặc khởi tạo được PostgreSQL:', error.message); await pool.end(); process.exitCode = 1; });
+}
+
+module.exports = {
+  server,
+  pool,
+  api,
+  start,
+  shutdown,
+  rateLimit,
+  clientIp,
+  extractOrderCodeFromPayment,
+  extractWebhookSecret,
+  verifyWebhookAuth,
+  normalizeWebhookTransactions,
+  processWebhookTransaction,
+  sanitizeFileName,
+  contentDispositionAttachment,
+  parseVietnamSlot
+};

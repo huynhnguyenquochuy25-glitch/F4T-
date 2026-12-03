@@ -9,9 +9,12 @@
     "setup:postgres": "node setup-postgres-database.js",
     "backup:postgres": "node backup-postgres.js",
     "backup:install": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-postgres-backup-task.ps1",
-    "backup:uninstall": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall-postgres-backup-task.ps1"
+    "backup:uninstall": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall-postgres-backup-task.ps1",
+    "test": "node --test tests/*.test.js"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.750.0",
+    "@aws-sdk/s3-request-presigner": "^3.750.0",
     "nodemailer": "^10.6.1",
     "pg": "^8.13.1",
     "web-push": "^4.0.0"

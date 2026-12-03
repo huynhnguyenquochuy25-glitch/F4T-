@@ -1,19 +1,41 @@
 var S = window.F4T_PRICING;
 /* Tạo OAuth 2.0 Web client trong Google Cloud và dán Web Client ID vào đây. */
 window.F4T_GOOGLE_CLIENT_ID = window.F4T_GOOGLE_CLIENT_ID || '';
+window.F4T_MAX_FILE_SIZE_MB = window.F4T_MAX_FILE_SIZE_MB || 50;
 var MQ = ["Slide thuyết trình", "Banner và poster", "Dịch tài liệu", "Bài viết chuẩn SEO", "Video quảng cáo", "Infographic", "Logo và nhận diện", "Phụ đề video", "Biểu đồ và báo cáo", "Ảnh bìa mạng xã hội"];
 /* Điền thông tin tài khoản studio để tạo QR VietQR trước khi dùng thanh toán thật. */
 window.F4T_PAYMENT = window.F4T_PAYMENT || { bankId: '', accountNo: '', accountName: '' };
+function getApiBase() {
+    return (location.hostname === 'localhost' || location.hostname === '127.0.0.1') && location.port && location.port !== '3002'
+        ? 'http://' + location.hostname + ':3002' : '';
+}
 var $ = function (i) { return document.getElementById(i) }, job = "Thiết kế PowerPoint", sel = 1;
+var serviceRadios = {};
 function money(n) {
     var amount = Number(n);
     return (Number.isFinite(amount) ? amount : 0).toLocaleString('vi-VN', { maximumFractionDigits: 0 }) + ' ₫';
+}
+function formatFileSize(bytes) {
+    var size = Number(bytes) || 0;
+    if (size < 1024) return size + ' B';
+    if (size < 1024 * 1024) return (size / 1024).toFixed(1) + ' KB';
+    return (size / (1024 * 1024)).toFixed(2) + ' MB';
 }
 $('mq').innerHTML = (MQ.map(function (x) { return '<span>' + x + '</span>' }).join('')) + (MQ.map(function (x) { return '<span aria-hidden="true">' + x + '</span>' }).join(''));
 Object.keys(S).forEach(function (k, i) {
     var l = document.createElement('label');
     l.innerHTML = '<input type="radio" name="j"' + (i == 0 ? ' checked' : '') + '><span>' + k + '</span>';
-    l.querySelector('input').onchange = function () { job = k; sel = 1; draw(); upd() }; $('sv').appendChild(l)
+    var radio = l.querySelector('input');
+    serviceRadios[k] = radio;
+    radio.onchange = function () { job = k; sel = 1; draw(); upd() }; $('sv').appendChild(l)
+});
+function selectServiceByName(name) {
+    if (!name || !Object.prototype.hasOwnProperty.call(S, name)) return;
+    var radio = serviceRadios[name];
+    if (radio) { radio.checked = true; job = name; sel = 1; draw(); upd() }
+}
+document.querySelectorAll('a[data-service]').forEach(function (link) {
+    link.addEventListener('click', function () { selectServiceByName(link.getAttribute('data-service')) });
 });
 function draw() {
     var L = S[job], pk = $('pk'); pk.innerHTML = '';
@@ -38,6 +60,71 @@ function upd() {
 }
 document.querySelectorAll('#ch input,input[type=date],input[type=time]').forEach(function (e) { e.addEventListener('change', upd) });
 $('d1').addEventListener('change', function () { $('d2').min = $('d1').value || iso(t) });
+var pendingOrderFiles = [];
+var orderInputFilesEl = $('orderInputFiles');
+var orderSelectedFilesEl = $('orderSelectedFiles');
+function renderPendingOrderFiles() {
+    if (!orderSelectedFilesEl) return;
+    orderSelectedFilesEl.innerHTML = '';
+    pendingOrderFiles.forEach(function (file, index) {
+        var chip = document.createElement('span');
+        chip.className = 'order-selected-file';
+        var label = document.createElement('span');
+        label.textContent = file.name + ' (' + formatFileSize(file.size) + ')';
+        var rmBtn = document.createElement('button');
+        rmBtn.type = 'button';
+        rmBtn.setAttribute('aria-label', 'Bỏ file ' + file.name);
+        rmBtn.textContent = '×';
+        rmBtn.addEventListener('click', function () {
+            pendingOrderFiles.splice(index, 1);
+            renderPendingOrderFiles();
+        });
+        chip.appendChild(label);
+        chip.appendChild(rmBtn);
+        orderSelectedFilesEl.appendChild(chip);
+    });
+}
+if (orderInputFilesEl) {
+    orderInputFilesEl.addEventListener('change', function () {
+        var maxMb = Number(window.F4T_MAX_FILE_SIZE_MB || 50);
+        var maxBytes = maxMb * 1024 * 1024;
+        var rejected = [];
+        Array.prototype.forEach.call(orderInputFilesEl.files || [], function (file) {
+            if (file.size <= 0 || file.size > maxBytes) { rejected.push(file.name); return; }
+            var dup = pendingOrderFiles.some(function (f) { return f.name === file.name && f.size === file.size && f.lastModified === file.lastModified; });
+            if (!dup) pendingOrderFiles.push(file);
+        });
+        orderInputFilesEl.value = '';
+        if (rejected.length) $('er').textContent = 'File vượt quá ' + maxMb + ' MB hoặc rỗng: ' + rejected.join(', ');
+        else $('er').textContent = '';
+        renderPendingOrderFiles();
+    });
+}
+async function uploadOrderFileDirect(orderId, file, kind) {
+    var presign = await window.F4TApi('/api/orders/' + encodeURIComponent(orderId) + '/files/presign', {
+        method: 'POST',
+        body: { kind: kind, fileName: file.name, fileSize: file.size, mimeType: file.type || 'application/octet-stream' }
+    });
+    var uploadTarget = presign.storageMode === 'pg' ? (getApiBase() + presign.uploadUrl) : presign.uploadUrl;
+    var putOptions = {
+        method: 'PUT',
+        headers: { 'Content-Type': presign.mimeType || 'application/octet-stream' },
+        body: file
+    };
+    if (presign.storageMode === 'pg') putOptions.credentials = 'include';
+    var putResponse = await fetch(uploadTarget, putOptions);
+    if (!putResponse.ok) {
+        var errMsg = 'Không tải được file "' + file.name + '" lên kho lưu trữ (HTTP ' + putResponse.status + ').';
+        try { var errJson = await putResponse.json(); if (errJson && errJson.error) errMsg = errJson.error; } catch (e) { }
+        throw new Error(errMsg);
+    }
+    return await window.F4TApi('/api/orders/' + encodeURIComponent(orderId) + '/files/confirm', {
+        method: 'POST',
+        body: { kind: kind, storageKey: presign.storageKey, fileName: presign.fileName, fileSize: file.size, mimeType: presign.mimeType }
+    });
+}
+window.F4TUploadOrderFile = uploadOrderFileDirect;
+
 $('fm').onsubmit = async function (e) {
     e.preventDefault(); $('ok').style.display = 'none';
     if (window.F4TAuth && F4TAuth.ready) await F4TAuth.ready;
@@ -62,10 +149,28 @@ $('fm').onsubmit = async function (e) {
     } catch (error) {
         $('er').textContent = error.message || 'Không gửi được đơn. Hãy thử lại.'; submitButton.disabled = false; return;
     }
+    var uploadErrors = [];
+    if (saved && pendingOrderFiles.length) {
+        $('er').textContent = '';
+        $('ok').style.display = 'block';
+        for (var fi = 0; fi < pendingOrderFiles.length; fi++) {
+            $('ok').textContent = 'Đã tạo đơn ' + saved.id + '. Đang tải file đính kèm (' + (fi + 1) + '/' + pendingOrderFiles.length + ')…';
+            try { await uploadOrderFileDirect(saved.id, pendingOrderFiles[fi], 'input'); }
+            catch (upErr) { uploadErrors.push(pendingOrderFiles[fi].name + ': ' + (upErr.message || 'lỗi tải lên')); }
+        }
+        pendingOrderFiles = [];
+        renderPendingOrderFiles();
+    }
     submitButton.disabled = false;
+    if (window.F4TRefreshAvailability) window.F4TRefreshAvailability();
     $('er').textContent = ''; $('ok').style.display = 'block';
-    $('ok').textContent = 'Đã tạo đơn “' + $('ti').value + '”' + (saved ? ' (mã ' + saved.id + ')' : '') + '. Tiếp tục tới Hồ sơ → Thanh toán để quét QR.';
-    if (saved) setTimeout(function () { F4TAuth.profile('pay') }, 500)
+    if (saved && saved.status === 'quote') {
+        $('ok').textContent = 'Đã gửi yêu cầu báo giá “' + $('ti').value + '” (mã ' + saved.id + '). Theo dõi báo giá và trao đổi trong Hồ sơ → Lịch sử.' + (uploadErrors.length ? ' Lưu ý: một số file chưa tải lên được, bạn có thể tải lại trong Lịch sử.' : '');
+        setTimeout(function () { F4TAuth.profile('history') }, 600);
+    } else {
+        $('ok').textContent = 'Đã tạo đơn “' + $('ti').value + '”' + (saved ? ' (mã ' + saved.id + ')' : '') + '. Tiếp tục tới Hồ sơ → Thanh toán để quét QR.' + (uploadErrors.length ? ' Lưu ý: một số file chưa tải lên được, bạn có thể tải lại trong Lịch sử.' : '');
+        if (saved) setTimeout(function () { F4TAuth.profile('pay') }, 600);
+    }
 };
 if (!document.documentElement.dataset.theme) document.documentElement.dataset.theme = matchMedia('(prefers-color-scheme:dark)').matches ? 'dark' : 'light';
 $('th').onclick = function () {
@@ -77,6 +182,16 @@ $('th').onclick = function () {
         r.animate({ clipPath: ['circle(0px at ' + x + 'px ' + y + 'px)', 'circle(' + R + 'px at ' + x + 'px ' + y + 'px)'] }, { duration: 750, easing: 'cubic-bezier(.4,0,.2,1)', pseudoElement: '::view-transition-new(root)' })
     })
 };
+var occupiedRanges = [];
+function slotUtcMs(d, m) {
+    return Date.UTC(d.getFullYear(), d.getMonth(), d.getDate(), Math.floor(m / 60), m % 60) - 7 * 60 * 60 * 1000;
+}
+function selectedStartMs() {
+    if (!$('d1').value || !$('h1').value) return null;
+    var p = $('d1').value.split('-'), w = $('h1').value.split(':');
+    return Date.UTC(+p[0], +p[1] - 1, +p[2], +w[0], +w[1]) - 7 * 60 * 60 * 1000;
+}
+
 /* Lucian UX/UI Prompt #279 · MIT License (c) 2026 Seokwoooo · https://lucianlabs.dev/uxui-prompt/#279 */
 function slotPicker(root, di, hi, title) {
     var rm = matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -95,31 +210,53 @@ function slotPicker(root, di, hi, title) {
         if (di.id === 'd2' && $('d1').value && $('h1').value) { var p = $('d1').value.split('-'), w = $('h1').value.split(':'); return { date: new Date(+p[0], +p[1] - 1, +p[2]), mins: +w[0] * 60 + +w[1] } }
         return { date: t0, mins: n.getHours() * 60 + n.getMinutes() }
     }
+    function isSlotBusy(d, m) {
+        if (!occupiedRanges.length) return false;
+        var slotMs = slotUtcMs(d, m);
+        if (di.id === 'd1') {
+            return occupiedRanges.some(function (r) { return slotMs >= r.startMs && slotMs < r.dueMs; });
+        }
+        var sMs = selectedStartMs();
+        if (sMs != null) {
+            return occupiedRanges.some(function (r) { return r.startMs < slotMs && r.dueMs > sMs; });
+        }
+        return occupiedRanges.some(function (r) { return slotMs > r.startMs && slotMs <= r.dueMs; });
+    }
     function slots(d) { if (d.getDay() === 0) return []; var mn = minInfo(), r = HOURS; if (key(d) === key(mn.date)) r = r.filter(function (m) { return m > mn.mins }); return r }
     function render() {
         var mn = minInfo(), a, z; ds.innerHTML = ''; days = [];
         for (var i = 0; i < 5; i++) {
             var d = new Date(mn.date.getFullYear(), mn.date.getMonth(), mn.date.getDate() + off * 5 + i), s = slots(d);
+            var avail = s.filter(function (m) { return !isSlotBusy(d, m); });
             var b = document.createElement('button'); b.type = 'button'; b.className = 'u279-dy'; b.setAttribute('aria-pressed', 'false');
             b.innerHTML = '<small></small><b>' + d.getDate() + '</b><i aria-hidden="true"></i>'; b.firstChild.textContent = WD[d.getDay()];
-            b.setAttribute('aria-label', WDF[d.getDay()] + ' ' + d.getDate() + '/' + (d.getMonth() + 1) + (s.length ? '' : ', kín lịch'));
-            if (!s.length) b.disabled = true;
+            b.setAttribute('aria-label', WDF[d.getDay()] + ' ' + d.getDate() + '/' + (d.getMonth() + 1) + (avail.length ? '' : ', kín lịch'));
+            if (!avail.length) b.disabled = true;
             (function (k) { b.addEventListener('click', function () { day(k) }) })(i);
-            ds.appendChild(b); days.push({ b: b, d: d, s: s }); if (i === 0) a = d; z = d
+            ds.appendChild(b); days.push({ b: b, d: d, s: s, avail: avail }); if (i === 0) a = d; z = d
         }
         sub.textContent = 'Tháng ' + (a.getMonth() + 1) + (z.getMonth() !== a.getMonth() ? ' – Tháng ' + (z.getMonth() + 1) : '');
         nv[0].disabled = off === 0; nv[1].disabled = off * 5 + 5 >= LIM;
         ls.innerHTML = ''; cd = -1;
-        for (var k = 0; k < 5; k++) { if (days[k].s.length) { day(k); break } }
+        for (var k = 0; k < 5; k++) { if (days[k].avail.length) { day(k); break } }
+        if (cd === -1) { for (var k2 = 0; k2 < 5; k2++) { if (days[k2].s.length) { day(k2); break } } }
     }
     function day(i) {
         if (i === cd) return; cd = i; days.forEach(function (x, k) { x.b.setAttribute('aria-pressed', k === i) }); ls.innerHTML = '';
         days[i].s.forEach(function (m, k) {
-            var r = document.createElement('div'); r.className = 'u279-rw'; r.style.animationDelay = k * 0.05 + 's';
+            var busy = isSlotBusy(days[i].d, m);
+            var r = document.createElement('div'); r.className = 'u279-rw' + (busy ? ' is-busy' : ''); r.style.animationDelay = k * 0.05 + 's';
             r.innerHTML = '<button type="button" class="u279-tm"></button><button type="button" class="u279-ok" tabindex="-1">Xác nhận</button>';
-            var tm = r.firstChild, ok = r.lastChild; tm.textContent = hm(m);
-            tm.addEventListener('click', function () { Array.prototype.forEach.call(ls.children, function (o) { o.classList.toggle('is-on', o === r); o.lastChild.tabIndex = o === r ? 0 : -1 }); setTimeout(function () { ok.focus({ preventScroll: true }) }, rm ? 0 : 300) });
-            ok.addEventListener('click', function () { commit(days[i].d, m) });
+            var tm = r.firstChild, ok = r.lastChild;
+            if (busy) {
+                tm.textContent = hm(m) + ' · Bận';
+                tm.disabled = true;
+                tm.title = 'Khung giờ này đã có lịch đặt';
+            } else {
+                tm.textContent = hm(m);
+                tm.addEventListener('click', function () { Array.prototype.forEach.call(ls.children, function (o) { o.classList.toggle('is-on', o === r); o.lastChild.tabIndex = o === r ? 0 : -1 }); setTimeout(function () { ok.focus({ preventScroll: true }) }, rm ? 0 : 300) });
+                ok.addEventListener('click', function () { commit(days[i].d, m) });
+            }
             ls.appendChild(r)
         })
     }
@@ -139,9 +276,11 @@ function slotPicker(root, di, hi, title) {
         var mn = minInfo();
         if (done && di.value) {
             var p = di.value.split('-'), w = hi.value.split(':'), d = new Date(+p[0], +p[1] - 1, +p[2]), t = +w[0] * 60 + +w[1];
-            var ok = key(d) > key(mn.date) || (key(d) === key(mn.date) && t > mn.mins); if (!ok) reset(); return
+            var ok = (key(d) > key(mn.date) || (key(d) === key(mn.date) && t > mn.mins)) && !isSlotBusy(d, t);
+            if (!ok) reset();
+            return;
         }
-        off = 0; render()
+        render();
     }
     render();
     return { refresh: refresh }
@@ -149,26 +288,120 @@ function slotPicker(root, di, hi, title) {
 var sp1 = slotPicker(document.querySelector('[data-for="1"]'), $('d1'), $('h1'), 'Ngày bắt đầu');
 var sp2 = slotPicker(document.querySelector('[data-for="2"]'), $('d2'), $('h2'), 'Hạn giao');
 $('d1').addEventListener('change', function () { sp2.refresh() });
+async function refreshAvailability() {
+    try {
+        var res = await fetch(getApiBase() + '/api/availability', { credentials: 'include' });
+        if (!res.ok) return;
+        var data = await res.json();
+        occupiedRanges = Array.isArray(data.ranges) ? data.ranges : [];
+        sp1.refresh(); sp2.refresh();
+    } catch (e) { }
+}
+window.F4TRefreshAvailability = refreshAvailability;
+refreshAvailability();
 
 draw(); upd();
 
-/* Menu thông báo chào mừng */
+/* Menu thông báo động & chào mừng */
 (function () {
     var wrap = document.getElementById('notificationWrap');
     if (!wrap) return;
     var button = document.getElementById('notificationButton'), panel = document.getElementById('notificationPanel');
+    var listEl = document.getElementById('notificationList'), welcomeEl = document.getElementById('notificationWelcome');
+    var badgeEl = document.getElementById('notificationBadge'), dotEl = document.getElementById('notificationDot');
+    var markAllBtn = document.getElementById('notificationMarkAllRead');
     var date = document.getElementById('notificationDate');
     date.textContent = new Date().toLocaleDateString('vi-VN');
+    var activeNotifTab = 'all';
+    var cachedNotifs = [];
+
+    function renderNotifications(notifications, unreadCount) {
+        cachedNotifs = Array.isArray(notifications) ? notifications : [];
+        var unread = Number(unreadCount || 0);
+        if (badgeEl) {
+            badgeEl.hidden = unread <= 0;
+            badgeEl.textContent = unread > 99 ? '99+' : String(unread);
+        }
+        if (dotEl) dotEl.hidden = unread <= 0;
+        if (markAllBtn) markAllBtn.hidden = unread <= 0;
+        if (!listEl) return;
+        listEl.innerHTML = '';
+        listEl.hidden = activeNotifTab === 'system';
+        if (welcomeEl) welcomeEl.hidden = false;
+        if (activeNotifTab === 'system') return;
+        cachedNotifs.forEach(function (item) {
+            var art = document.createElement('article');
+            art.className = 'notification-item' + (item.is_read ? '' : ' is-unread') + (item.order_id ? ' is-clickable' : '');
+            var icon = document.createElement('span');
+            icon.className = 'notification-icon';
+            icon.setAttribute('aria-hidden', 'true');
+            icon.innerHTML = '<svg viewBox="0 0 24 24"><path d="M6 9a6 6 0 1112 0c0 6 2 7 2 7H4s2-1 2-7zM10 20a2 2 0 004 0"/></svg>';
+            var copy = document.createElement('div');
+            copy.className = 'notification-copy';
+            var head = document.createElement('div');
+            var tag = document.createElement('span');
+            tag.className = 'notification-tag' + (item.order_id ? ' is-order' : '');
+            tag.textContent = item.order_id || 'THÔNG BÁO';
+            var titleEl = document.createElement('b');
+            titleEl.textContent = item.title;
+            head.appendChild(tag); head.appendChild(titleEl);
+            var bodyEl = document.createElement('p');
+            bodyEl.textContent = item.body;
+            var timeEl = document.createElement('time');
+            timeEl.textContent = new Date(item.created_at).toLocaleString('vi-VN');
+            copy.appendChild(head); copy.appendChild(bodyEl); copy.appendChild(timeEl);
+            art.appendChild(icon); art.appendChild(copy);
+            art.addEventListener('click', async function () {
+                if (!item.is_read && window.F4TApi) {
+                    try { await window.F4TApi('/api/notifications/read', { method: 'POST', body: { id: item.id } }); } catch (e) { }
+                    refreshNotifications();
+                }
+                if (item.order_id && window.F4TAuth) {
+                    panel.hidden = true;
+                    button.setAttribute('aria-expanded', 'false');
+                    if (window.F4TOpenOrderWorkspace) window.F4TOpenOrderWorkspace(item.order_id);
+                    var goPay = /thanh toán|báo giá/i.test(item.title || '');
+                    window.F4TAuth.profile(goPay ? 'pay' : 'history');
+                }
+            });
+            listEl.appendChild(art);
+        });
+    }
+
+    async function refreshNotifications() {
+        if (!window.F4TAuth || !window.F4TAuth.user() || !window.F4TApi) {
+            renderNotifications([], 0);
+            return;
+        }
+        try {
+            var data = await window.F4TApi('/api/notifications');
+            renderNotifications(data.notifications || [], data.unreadCount || 0);
+        } catch (e) { }
+    }
+    window.F4TRefreshNotifications = refreshNotifications;
+
+    if (markAllBtn) {
+        markAllBtn.addEventListener('click', async function () {
+            if (!window.F4TApi) return;
+            markAllBtn.disabled = true;
+            try { await window.F4TApi('/api/notifications/read', { method: 'POST', body: {} }); } catch (e) { }
+            markAllBtn.disabled = false;
+            refreshNotifications();
+        });
+    }
     button.addEventListener('click', function () {
         panel.hidden = !panel.hidden;
         button.setAttribute('aria-expanded', String(!panel.hidden));
+        if (!panel.hidden) refreshNotifications();
     });
     [].forEach.call(panel.querySelectorAll('.notification-tab'), function (tab) {
         tab.addEventListener('click', function () {
+            activeNotifTab = tab.getAttribute('data-notif-tab') || 'all';
             panel.querySelectorAll('.notification-tab').forEach(function (item) {
                 var active = item === tab;
                 item.classList.toggle('active', active); item.setAttribute('aria-selected', String(active));
             });
+            renderNotifications(cachedNotifs, Number(badgeEl && !badgeEl.hidden ? badgeEl.textContent : 0));
         });
     });
     document.addEventListener('pointerdown', function (e) {
@@ -265,6 +498,7 @@ draw(); upd();
         currentUser = user || null;
         if (currentUser && currentUser.role === 'admin' && knownAdminOrderIds === null) apiRequest('/api/admin/orders').then(function (data) { trackAdminOrders(data.orders || []) }).catch(function () {});
         if (typeof refreshUI === 'function') refreshUI();
+        if (window.F4TRefreshNotifications) window.F4TRefreshNotifications();
         return currentUser
     }
 
@@ -364,6 +598,11 @@ draw(); upd();
     apiRequest('/api/config').then(function (config) {
         window.F4T_GOOGLE_CLIENT_ID = config.googleClientId || '';
         window.F4T_PAYMENT = config.payment || window.F4T_PAYMENT;
+        if (config.maxFileSizeMb) {
+            window.F4T_MAX_FILE_SIZE_MB = Number(config.maxFileSizeMb) || 15;
+            var hint = document.getElementById('orderUploadHint');
+            if (hint) hint.textContent = 'Chọn nhiều file tài liệu, đề bài, slide mẫu… (tối đa ' + window.F4T_MAX_FILE_SIZE_MB + ' MB / file). File sẽ được tải lên ngay khi bạn bấm Đặt lịch.';
+        }
         initGoogleButtons();
     }).catch(function () { googleStatus('Nút Google đã sẵn sàng; hãy chạy backend để hoàn tất đăng nhập và tải cấu hình thanh toán.'); });
 
@@ -725,6 +964,14 @@ draw(); upd();
         var result = await apiRequest('/api/admin/orders/' + encodeURIComponent(id) + '/transition', { method: 'POST', body: { status: next } });
         return result.order;
     }
+    async function adminQuoteOrder(id, price, note) {
+        var result = await apiRequest('/api/admin/orders/' + encodeURIComponent(id) + '/quote', { method: 'POST', body: { price: price, note: note } });
+        return result.order;
+    }
+    async function adminCancelOrder(id, reason) {
+        var result = await apiRequest('/api/admin/orders/' + encodeURIComponent(id) + '/cancel', { method: 'POST', body: { reason: reason } });
+        return result.order;
+    }
 
     /* Thông báo */
     var nt = document.getElementById('authNotice'), ntT;
@@ -814,6 +1061,244 @@ draw(); upd();
         var m = { awaiting_payment: ['pending', 'Chờ thanh toán'], awaiting_review: ['pending', 'Chờ duyệt thanh toán'], ready: ['ready', 'Đã duyệt · chờ nhận đơn'], accepted: ['accepted', 'Đã nhận đơn'], in_progress: ['working', 'Đang thực hiện'], confirmed: ['ready', 'Đã xác nhận'], quote: ['pending', 'Chờ báo giá'], pending: ['pending', 'Chờ xác nhận'], done: ['done', 'Hoàn thành'], cancelled: ['cancelled', 'Đã hủy'] };
         return m[o.status] || m.pending
     }
+    var openOrderWorkspaces = new Set();
+    var draftChatByOrder = {};
+    var activeWorkspaceUploads = 0;
+    window.F4TOpenOrderWorkspace = function (orderId) {
+        if (orderId) openOrderWorkspaces.add(orderId);
+    };
+    function buildVietQrUrl(o) {
+        var bank = window.F4T_PAYMENT || {};
+        if (bank.bankId && bank.accountNo && o && o.price != null) {
+            var qrUrl = 'https://img.vietqr.io/image/' + encodeURIComponent(bank.bankId) + '-' + encodeURIComponent(bank.accountNo) + '-compact2.png'
+                + '?amount=' + encodeURIComponent(String(Math.round(Number(o.price))))
+                + '&addInfo=' + encodeURIComponent(o.id);
+            if (bank.accountName) qrUrl += '&accountName=' + encodeURIComponent(bank.accountName);
+            return qrUrl;
+        }
+        return '/assets/bank-qr.png';
+    }
+    function isInteractingInsideList(containerId) {
+        if (activeWorkspaceUploads > 0) return true;
+        var container = document.getElementById(containerId);
+        var active = document.activeElement;
+        return Boolean(container && active && container.contains(active) && /^(INPUT|TEXTAREA|SELECT)$/i.test(active.tagName));
+    }
+    function createOrderWorkspace(o, isAdminView) {
+        var wrap = el('div', 'order-workspace-wrap');
+        var isOpen = openOrderWorkspaces.has(o.id);
+        var toggleBtn = el('button', 'order-workspace-toggle', isOpen ? 'Thu gọn file & trao đổi' : 'File & Trao đổi');
+        toggleBtn.type = 'button';
+        toggleBtn.setAttribute('aria-expanded', String(isOpen));
+        var panel = el('div', 'order-workspace');
+        panel.hidden = !isOpen;
+
+        var filesBox = el('div', 'order-files');
+        filesBox.appendChild(el('h5', null, 'Tệp đính kèm & Bàn giao'));
+        var filesContent = el('div', 'order-files-content');
+        filesBox.appendChild(filesContent);
+
+        if (o.status !== 'cancelled') {
+            var uploadRow = el('div', 'order-file-upload-row');
+            var kindSelect = null;
+            if (isAdminView) {
+                kindSelect = document.createElement('select');
+                kindSelect.setAttribute('aria-label', 'Loại file tải lên');
+                var optDraft = document.createElement('option'); optDraft.value = 'draft'; optDraft.textContent = 'Bản nháp';
+                var optFinal = document.createElement('option'); optFinal.value = 'final'; optFinal.textContent = 'Thành phẩm';
+                kindSelect.appendChild(optDraft); kindSelect.appendChild(optFinal);
+                if (o.status === 'in_progress' || o.status === 'done') kindSelect.value = 'final';
+                uploadRow.appendChild(kindSelect);
+            }
+            var hiddenPicker = document.createElement('input');
+            hiddenPicker.type = 'file'; hiddenPicker.multiple = true; hiddenPicker.hidden = true;
+            var uploadBtn = el('button', 'order-file-upload-btn', isAdminView ? '+ Tải file lên đơn' : '+ Gửi thêm tài liệu');
+            uploadBtn.type = 'button';
+            uploadBtn.addEventListener('click', function () { hiddenPicker.click(); });
+            hiddenPicker.addEventListener('change', async function () {
+                var selected = Array.prototype.slice.call(hiddenPicker.files || []);
+                hiddenPicker.value = '';
+                if (!selected.length) return;
+                var kind = isAdminView && kindSelect ? kindSelect.value : 'input';
+                var maxMb = Number(window.F4T_MAX_FILE_SIZE_MB || 50);
+                var maxBytes = maxMb * 1024 * 1024;
+                uploadBtn.disabled = true;
+                activeWorkspaceUploads++;
+                try {
+                    for (var i = 0; i < selected.length; i++) {
+                        if (selected[i].size <= 0 || selected[i].size > maxBytes) {
+                            throw new Error('File "' + selected[i].name + '" vượt quá giới hạn ' + maxMb + ' MB hoặc rỗng.');
+                        }
+                        uploadBtn.textContent = 'Đang tải ' + (i + 1) + '/' + selected.length + '…';
+                        await window.F4TUploadOrderFile(o.id, selected[i], kind);
+                    }
+                    showNotice('Đã tải lên ' + selected.length + ' file cho đơn ' + o.id + '.', false);
+                    await loadFiles();
+                } catch (error) {
+                    showNotice(error.message || 'Không tải file lên được.', false);
+                } finally {
+                    activeWorkspaceUploads = Math.max(0, activeWorkspaceUploads - 1);
+                    uploadBtn.disabled = false;
+                    uploadBtn.textContent = isAdminView ? '+ Tải file lên đơn' : '+ Gửi thêm tài liệu';
+                }
+            });
+            uploadRow.appendChild(hiddenPicker);
+            uploadRow.appendChild(uploadBtn);
+            filesBox.appendChild(uploadRow);
+        }
+
+        var chatBox = el('div', 'order-chat');
+        chatBox.appendChild(el('h5', null, 'Trao đổi trực tiếp'));
+        var chatList = el('div', 'order-chat-list');
+        chatBox.appendChild(chatList);
+        var chatForm = document.createElement('form');
+        chatForm.className = 'order-chat-form';
+        var chatInput = document.createElement('textarea');
+        chatInput.rows = 1;
+        chatInput.placeholder = 'Nhập tin nhắn trao đổi về đơn ' + o.id + '…';
+        chatInput.value = draftChatByOrder[o.id] || '';
+        chatInput.addEventListener('input', function () { draftChatByOrder[o.id] = chatInput.value; });
+        var chatSend = el('button', null, 'Gửi');
+        chatSend.type = 'submit';
+        chatForm.appendChild(chatInput);
+        chatForm.appendChild(chatSend);
+        chatBox.appendChild(chatForm);
+
+        panel.appendChild(filesBox);
+        panel.appendChild(chatBox);
+        wrap.appendChild(toggleBtn);
+        wrap.appendChild(panel);
+
+        function renderFileGroup(title, items) {
+            var grp = el('div', 'order-file-group');
+            grp.appendChild(el('div', 'order-file-group-label', title));
+            if (!items.length) {
+                grp.appendChild(el('p', 'order-chat-empty', 'Chưa có tệp nào.'));
+                return grp;
+            }
+            items.forEach(function (f) {
+                var row = el('div', 'order-file-row');
+                var meta = el('div', 'order-file-meta');
+                var nameEl = el('b', null, f.file_name);
+                if (f.kind === 'draft' || f.kind === 'final') {
+                    nameEl.appendChild(el('span', 'order-file-badge', f.kind === 'final' ? 'Thành phẩm' : 'Bản nháp'));
+                }
+                meta.appendChild(nameEl);
+                meta.appendChild(el('small', null, formatFileSize(f.file_size) + ' · ' + (f.uploader_name || '') + ' · ' + new Date(f.created_at).toLocaleString('vi-VN')));
+                row.appendChild(meta);
+                if (f.downloadUrl) {
+                    var dl = el('a', 'order-file-dl', 'Tải xuống');
+                    dl.href = f.downloadUrl.indexOf('/api/') === 0 ? (getApiBase() + f.downloadUrl) : f.downloadUrl;
+                    dl.target = '_blank';
+                    dl.rel = 'noopener';
+                    row.appendChild(dl);
+                }
+                grp.appendChild(row);
+            });
+            return grp;
+        }
+
+        async function loadFiles() {
+            filesContent.innerHTML = '';
+            filesContent.appendChild(el('p', 'order-chat-empty', 'Đang tải danh sách tệp…'));
+            try {
+                var data = await apiRequest('/api/orders/' + encodeURIComponent(o.id) + '/files');
+                var list = data.files || [];
+                filesContent.innerHTML = '';
+                var inputs = list.filter(function (f) { return f.kind === 'input'; });
+                var outputs = list.filter(function (f) { return f.kind === 'draft' || f.kind === 'final'; });
+                filesContent.appendChild(renderFileGroup('Tài liệu khách gửi', inputs));
+                filesContent.appendChild(renderFileGroup('Bản nháp & Thành phẩm từ Studio', outputs));
+            } catch (error) {
+                filesContent.innerHTML = '';
+                filesContent.appendChild(el('p', 'order-chat-empty', error.message || 'Không tải được danh sách tệp.'));
+            }
+        }
+
+        var lastRenderedMsgCount = -1;
+        async function loadMessages(forceScroll) {
+            try {
+                var data = await apiRequest('/api/orders/' + encodeURIComponent(o.id) + '/messages');
+                var msgs = data.messages || [];
+                if (!forceScroll && msgs.length === lastRenderedMsgCount) return;
+                lastRenderedMsgCount = msgs.length;
+                chatList.innerHTML = '';
+                if (!msgs.length) {
+                    chatList.appendChild(el('p', 'order-chat-empty', 'Chưa có tin nhắn nào. Hãy nhắn để trao đổi chi tiết trực tiếp tại đây.'));
+                    return;
+                }
+                msgs.forEach(function (m) {
+                    var isMine = isAdminView ? m.sender_role === 'admin' : m.sender_role === 'customer';
+                    var item = el('div', 'order-chat-msg' + (isMine ? ' is-mine' : ''));
+                    var hd = el('div', 'order-chat-msg-head');
+                    hd.appendChild(el('b', null, (m.sender_role === 'admin' ? 'F4T Studio · ' : '') + (m.sender_name || (m.sender_role === 'admin' ? 'Admin' : 'Khách'))));
+                    hd.appendChild(el('span', null, new Date(m.created_at).toLocaleString('vi-VN')));
+                    item.appendChild(hd);
+                    item.appendChild(el('div', 'order-chat-msg-body', m.body));
+                    chatList.appendChild(item);
+                });
+                chatList.scrollTop = chatList.scrollHeight;
+            } catch (error) {
+                if (lastRenderedMsgCount === -1) {
+                    chatList.innerHTML = '';
+                    chatList.appendChild(el('p', 'order-chat-empty', error.message || 'Không tải được hội thoại.'));
+                }
+            }
+        }
+
+        var chatPoll = null;
+        function startChatPoll() {
+            stopChatPoll();
+            chatPoll = setInterval(function () {
+                if (!document.body.contains(panel) || panel.hidden) { stopChatPoll(); return; }
+                if (!document.hidden) loadMessages(false);
+            }, 6000);
+        }
+        function stopChatPoll() {
+            if (chatPoll) { clearInterval(chatPoll); chatPoll = null; }
+        }
+
+        chatForm.addEventListener('submit', async function (ev) {
+            ev.preventDefault();
+            var body = chatInput.value.trim();
+            if (!body) return;
+            chatSend.disabled = true;
+            try {
+                await apiRequest('/api/orders/' + encodeURIComponent(o.id) + '/messages', { method: 'POST', body: { body: body } });
+                chatInput.value = '';
+                delete draftChatByOrder[o.id];
+                await loadMessages(true);
+            } catch (error) {
+                showNotice(error.message || 'Chưa gửi được tin nhắn.', false);
+            } finally {
+                chatSend.disabled = false;
+            }
+        });
+
+        toggleBtn.addEventListener('click', function () {
+            var nextOpen = panel.hidden;
+            panel.hidden = !nextOpen;
+            toggleBtn.setAttribute('aria-expanded', String(nextOpen));
+            toggleBtn.textContent = nextOpen ? 'Thu gọn file & trao đổi' : 'File & Trao đổi';
+            if (nextOpen) {
+                openOrderWorkspaces.add(o.id);
+                loadFiles();
+                loadMessages(true);
+                startChatPoll();
+            } else {
+                openOrderWorkspaces.delete(o.id);
+                stopChatPoll();
+            }
+        });
+
+        if (isOpen) {
+            loadFiles();
+            loadMessages(true);
+            startChatPoll();
+        }
+        return { wrap: wrap, toggleBtn: toggleBtn };
+    }
+
     async function renderHistory() {
         var box = document.getElementById('historyList'), empty = document.getElementById('historyEmpty'), list = [];
         box.innerHTML = '';
@@ -829,15 +1314,22 @@ draw(); upd();
             ['Bắt đầu', vd(o.d1, o.h1)], ['Hạn giao', vd(o.d2, o.h2)], ['Thanh toán', o.paid ? 'Đã thanh toán' : 'Chưa thanh toán'],
             ['Đặt lúc', new Date(o.created).toLocaleString('vi-VN')]];
             if (o.opts && o.opts.length) rows.push(['Tuỳ chọn', o.opts.join(', ')]);
+            if (o.quoteNote) rows.push(['Ghi chú báo giá', o.quoteNote]);
+            if (o.cancelReason) rows.push(['Lý do hủy', o.cancelReason]);
             if (o.cancelledAt) rows.push(['Đã hủy lúc', new Date(o.cancelledAt).toLocaleString('vi-VN')]);
             c.appendChild(infoRows(rows));
+            var actions = el('div', 'order-card-actions');
+            var ws = createOrderWorkspace(o, false);
+            actions.appendChild(ws.toggleBtn);
             if (o.status === 'quote' || o.status === 'awaiting_payment') {
                 var cancelButton = el('button', 'cancel-order-btn', 'Hủy đơn'); cancelButton.type = 'button';
+                cancelButton.style.marginTop = '0';
                 cancelButton.addEventListener('click', async function () {
                     if (!window.confirm('Chỉ hủy nếu bạn chưa chuyển khoản. Nếu đã chuyển tiền, hãy liên hệ studio để được hỗ trợ. Bạn muốn hủy đơn này?')) return;
                     cancelButton.disabled = true;
                     try {
                         await cancelCustomerOrder(o.id);
+                        if (window.F4TRefreshAvailability) window.F4TRefreshAvailability();
                         await renderHistory(); await renderPay();
                         showNotice('Đơn đã được hủy.', false);
                     } catch (error) {
@@ -845,8 +1337,10 @@ draw(); upd();
                         showNotice(error.message || 'Không hủy được đơn.', false);
                     }
                 });
-                c.appendChild(cancelButton);
+                actions.appendChild(cancelButton);
             }
+            c.appendChild(actions);
+            c.appendChild(ws.wrap);
             box.appendChild(c)
         })
     }
@@ -869,17 +1363,34 @@ draw(); upd();
             var st = o.paid ? ['done', 'Đã xác nhận thanh toán'] : statusInfo(o);
             hd.appendChild(el('span', 'history-badge ' + st[0], st[1])); c.appendChild(hd);
             var rows = [['Mã đơn', o.id], ['Số tiền', o.price != null ? money(o.price) : 'Báo giá riêng']];
+            if (o.quoteNote) rows.push(['Ghi chú báo giá', o.quoteNote]);
             if (o.paid) rows.push(['Phương thức', o.paid.method], ['Thời gian', new Date(o.paid.at).toLocaleString('vi-VN')]);
             c.appendChild(infoRows(rows));
             if (o.status === 'awaiting_payment' && o.price != null) {
+                var bank = window.F4T_PAYMENT || {};
                 var row = el('div', 'pay-row'), details = el('div', 'qr-payment');
-                details.appendChild(el('b', null, 'Quét QR chuyển khoản'));
-                details.appendChild(el('p', null, 'Quét mã Vietcombank, rồi kiểm tra và nhập đúng số tiền cùng nội dung chuyển khoản bên dưới.'));
-                var qr = document.createElement('img'); qr.className = 'payment-qr'; qr.alt = 'Mã QR nhận tiền Vietcombank'; qr.src = '/assets/bank-qr.png';
+                details.appendChild(el('b', null, 'Quét mã VietQR chuyển khoản'));
+                details.appendChild(el('p', null, 'Mã QR đã điền sẵn số tiền và nội dung chuyển khoản. Bạn chỉ cần mở app ngân hàng và quét.'));
+                var qr = document.createElement('img'); qr.className = 'payment-qr'; qr.alt = 'Mã QR VietQR chuyển khoản';
+                qr.src = buildVietQrUrl(o);
+                qr.onerror = function () { if (qr.src.indexOf('/assets/bank-qr.png') < 0) qr.src = '/assets/bank-qr.png'; };
                 details.appendChild(qr);
+                if (bank.bankId && bank.accountNo) {
+                    details.appendChild(el('p', 'payment-bank-meta', 'Ngân hàng: ' + bank.bankId + ' · STK: ' + bank.accountNo + (bank.accountName ? ' (' + bank.accountName + ')' : '')));
+                }
                 details.appendChild(el('p', 'payment-amount', 'Số tiền cần chuyển: ' + money(o.price)));
-                details.appendChild(el('p', 'payment-reference', 'Nội dung chuyển khoản: ' + o.id));
-                details.appendChild(el('p', null, 'Sau khi chuyển khoản, bấm “Tôi đã chuyển khoản”. Đơn sẽ chờ admin xác nhận giao dịch.'));
+                var refRow = el('div', 'payment-copy-row');
+                refRow.appendChild(el('p', 'payment-reference', 'Nội dung chuyển khoản: ' + o.id));
+                var copyBtn = el('button', 'payment-copy-btn', 'Sao chép mã'); copyBtn.type = 'button';
+                copyBtn.addEventListener('click', function () {
+                    if (navigator.clipboard && navigator.clipboard.writeText) {
+                        navigator.clipboard.writeText(o.id).then(function () { showNotice('Đã sao chép nội dung: ' + o.id, false); }).catch(function () { });
+                    }
+                });
+                refRow.appendChild(copyBtn);
+                details.appendChild(refRow);
+                details.appendChild(el('p', 'payment-auto-hint', 'Hệ thống tự động xác nhận sau vài giây khi bạn chuyển đúng số tiền và nội dung ' + o.id + '.'));
+                details.appendChild(el('p', null, 'Nếu sau 1–2 phút chưa thấy tự duyệt hoặc chuyển nhầm nội dung, bấm nút bên dưới để admin kiểm tra thủ công.'));
                 var bt = el('button', 'pay-btn', 'Tôi đã chuyển khoản'); bt.type = 'button';
                 bt.addEventListener('click', async function () {
                     bt.disabled = true;
@@ -927,23 +1438,77 @@ draw(); upd();
             var rows = [['Khách hàng', o.customerName || 'Khách'], ['Email tài khoản', o.customerEmail], ['Dịch vụ / gói', o.job + ' · ' + o.pkg], ['Giá trị đơn', o.price != null ? money(o.price) : 'Chờ báo giá'], ['Thời gian làm', vd(o.d1, o.h1) + ' → ' + vd(o.d2, o.h2)], ['Kênh liên hệ', o.contactChannel === 'email' ? 'Email' : o.contactChannel === 'zalo' ? 'Zalo / điện thoại' : 'Email hoặc Zalo'], ['Thông tin liên hệ', o.contact || '—']];
             if (o.opts && o.opts.length) rows.push(['Tuỳ chọn thêm', o.opts.join(', ')]);
             if (o.desc) rows.push(['Mô tả', o.desc]);
+            if (o.quoteNote) rows.push(['Ghi chú báo giá', o.quoteNote]);
+            if (o.cancelReason) rows.push(['Lý do hủy', o.cancelReason]);
             if (o.paymentSubmittedAt) rows.push(['Khách báo đã chuyển', new Date(o.paymentSubmittedAt).toLocaleString('vi-VN')]);
             if (o.acceptedAt) rows.push(['Admin nhận đơn', new Date(o.acceptedAt).toLocaleString('vi-VN')]);
             if (o.startedAt) rows.push(['Bắt đầu làm', new Date(o.startedAt).toLocaleString('vi-VN')]);
             if (o.completedAt) rows.push(['Hoàn thành', new Date(o.completedAt).toLocaleString('vi-VN')]);
             c.appendChild(infoRows(rows));
+            if (o.status === 'quote') {
+                var quoteBox = el('div', 'admin-quote-box');
+                quoteBox.appendChild(el('b', null, 'Gửi báo giá cho đơn “Việc khác”'));
+                var qFields = el('div', 'admin-quote-fields');
+                var priceInp = document.createElement('input'); priceInp.type = 'number'; priceInp.min = '1000'; priceInp.step = '1000'; priceInp.placeholder = 'Giá (VNĐ), vd: 150000';
+                var noteInp = document.createElement('input'); noteInp.type = 'text'; noteInp.maxLength = 500; noteInp.placeholder = 'Ghi chú báo giá cho khách (tùy chọn)';
+                var quoteBtn = el('button', 'pay-btn', 'Gửi báo giá'); quoteBtn.type = 'button';
+                quoteBtn.addEventListener('click', async function () {
+                    var priceVal = Number(priceInp.value);
+                    if (!Number.isSafeInteger(priceVal) || priceVal <= 0) { showNotice('Vui lòng nhập số tiền hợp lệ (số nguyên dương VNĐ).', false); priceInp.focus(); return; }
+                    quoteBtn.disabled = true;
+                    try {
+                        await adminQuoteOrder(o.id, priceVal, noteInp.value.trim());
+                        await renderAdmin();
+                        showNotice('Đã gửi báo giá ' + money(priceVal) + ' cho đơn ' + o.id + '.', false);
+                    } catch (error) {
+                        quoteBtn.disabled = false;
+                        showNotice(error.message || 'Không gửi được báo giá.', false);
+                    }
+                });
+                qFields.appendChild(priceInp); qFields.appendChild(noteInp); qFields.appendChild(quoteBtn);
+                quoteBox.appendChild(qFields);
+                c.appendChild(quoteBox);
+            }
+            var actions = el('div', 'admin-order-actions');
+            var ws = createOrderWorkspace(o, true);
             var next = { awaiting_review: ['ready', 'Duyệt thanh toán'], ready: ['accepted', 'Nhận đơn'], accepted: ['in_progress', 'Bắt đầu làm'], in_progress: ['done', 'Đánh dấu hoàn thành'] }[o.status];
             if (next) {
-                var actions = el('div', 'admin-order-actions'), bt = el('button', 'pay-btn admin-action-primary', next[1]); bt.type = 'button';
+                var bt = el('button', 'pay-btn admin-action-primary', next[1]); bt.type = 'button';
                 bt.addEventListener('click', async function () {
                     bt.disabled = true;
-                    try { await adminTransition(o.id, next[0]); await renderAdmin(); showNotice('Đã cập nhật đơn ' + o.id + ': ' + next[1] + '.', false) }
+                    try {
+                        await adminTransition(o.id, next[0]);
+                        if (next[0] === 'done' && window.F4TRefreshAvailability) window.F4TRefreshAvailability();
+                        await renderAdmin();
+                        showNotice('Đã cập nhật đơn ' + o.id + ': ' + next[1] + '.', false);
+                    }
                     catch (error) { bt.disabled = false; showNotice(error.message || 'Không cập nhật được đơn.', false) }
                 });
                 actions.appendChild(bt);
                 if (o.status === 'awaiting_review') actions.appendChild(el('small', 'admin-check-hint', 'Chỉ duyệt sau khi đã kiểm tra tiền vào tài khoản.'));
-                c.appendChild(actions)
             }
+            actions.appendChild(ws.toggleBtn);
+            if (o.status !== 'done' && o.status !== 'cancelled') {
+                var cancelAdminBtn = el('button', 'cancel-order-btn', 'Hủy đơn'); cancelAdminBtn.type = 'button';
+                cancelAdminBtn.style.marginTop = '0';
+                cancelAdminBtn.addEventListener('click', async function () {
+                    var reason = window.prompt('Nhập lý do hủy đơn ' + o.id + ' (khách sẽ nhìn thấy lý do này):', '');
+                    if (reason === null) return;
+                    cancelAdminBtn.disabled = true;
+                    try {
+                        await adminCancelOrder(o.id, reason.trim());
+                        if (window.F4TRefreshAvailability) window.F4TRefreshAvailability();
+                        await renderAdmin();
+                        showNotice('Đã hủy đơn ' + o.id + '.', false);
+                    } catch (error) {
+                        cancelAdminBtn.disabled = false;
+                        showNotice(error.message || 'Không hủy được đơn.', false);
+                    }
+                });
+                actions.appendChild(cancelAdminBtn);
+            }
+            c.appendChild(actions);
+            c.appendChild(ws.wrap);
             box.appendChild(c)
         })
     }
@@ -1042,14 +1607,16 @@ draw(); upd();
     });
     setInterval(async function () {
         if (document.hidden) return;
+        if (curUser() && window.F4TRefreshNotifications) window.F4TRefreshNotifications();
         var activeTab = !pOv.hidden ? (new URLSearchParams(location.hash.split('?')[1] || '').get('tab') || 'info') : '';
         if (adminMode) {
-            if (activeTab === 'admin') { renderAdmin(); refreshAdminDeliveryStatus() }
-            else {
+            if (activeTab === 'admin') {
+                if (!isInteractingInsideList('adminList')) { renderAdmin(); refreshAdminDeliveryStatus(); }
+            } else {
                 try { trackAdminOrders((await apiRequest('/api/admin/orders')).orders || []) } catch (e) { }
             }
         }
-        if (activeTab === 'history') renderHistory();
+        if (activeTab === 'history' && !isInteractingInsideList('historyList')) renderHistory();
         else if (activeTab === 'pay') renderPay();
     }, 15000);
     function showTab(t) {
