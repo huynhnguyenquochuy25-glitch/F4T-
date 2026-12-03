@@ -1,0 +1,691 @@
+'use strict';
+
+const http = require('node:http');
+const path = require('node:path');
+const fs = require('node:fs');
+const crypto = require('node:crypto');
+const { Pool } = require('pg');
+const nodemailer = require('nodemailer');
+const webpush = require('web-push');
+const PRICING = require('./pricing-data.js');
+
+const ROOT = __dirname;
+loadEnv(path.join(ROOT, '.env'));
+const PROD = process.env.NODE_ENV === 'production';
+const PORT = Number(process.env.PORT || 3002);
+const HOST = process.env.HOST || (PROD ? '0.0.0.0' : '127.0.0.1');
+const SESSION_SECRET = process.env.SESSION_SECRET || 'dev-only-change-this-session-secret-to-a-long-random-value';
+const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
+const ADMIN_EMAILS = new Set((process.env.ADMIN_EMAILS || '').split(',').map(normalizeEmail).filter(Boolean));
+const BANK = { bankId: process.env.BANK_ID || '', accountNo: process.env.BANK_ACCOUNT_NO || '', accountName: process.env.BANK_ACCOUNT_NAME || '' };
+const DATABASE_URL = process.env.DATABASE_URL || '';
+const SMTP_HOST = process.env.SMTP_HOST || '';
+const SMTP_PORT = Number(process.env.SMTP_PORT || 587);
+const SMTP_SECURE = String(process.env.SMTP_SECURE || (SMTP_PORT === 465 ? 'true' : 'false')).toLowerCase() === 'true';
+const SMTP_USER = process.env.SMTP_USER || '';
+const SMTP_PASS = process.env.SMTP_PASS || '';
+const MAIL_FROM = process.env.MAIL_FROM || (SMTP_USER ? `F4T Studio <${SMTP_USER}>` : 'F4T Studio');
+const APP_BASE_URL = (process.env.APP_BASE_URL || process.env.RENDER_EXTERNAL_URL || 'http://127.0.0.1:5500').replace(/\/+$/, '');
+const WEB_ORIGINS = new Set((process.env.WEB_ORIGINS || '').split(',').map(value => value.trim().replace(/\/+$/, '')).filter(Boolean));
+const VAPID_PUBLIC_KEY = process.env.VAPID_PUBLIC_KEY || '';
+const VAPID_PRIVATE_KEY = process.env.VAPID_PRIVATE_KEY || '';
+const VAPID_SUBJECT = process.env.VAPID_SUBJECT || (ADMIN_EMAILS.size ? `mailto:${[...ADMIN_EMAILS][0]}` : 'mailto:admin@example.com');
+const PUSH_ENABLED = Boolean(VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY);
+
+const postgresConfig = DATABASE_URL ? { connectionString: DATABASE_URL } : {
+  host: process.env.PGHOST || '127.0.0.1', port: Number(process.env.PGPORT || 5432),
+  user: process.env.PGUSER || 'postgres', password: process.env.PGPASSWORD || '', database: process.env.PGDATABASE || 'f4t_studio'
+};
+if (!DATABASE_URL && !postgresConfig.password) throw new Error('Set PGPASSWORD or DATABASE_URL in .env to connect to PostgreSQL.');
+if (PROD && (SESSION_SECRET.length < 32 || SESSION_SECRET.startsWith('dev-only') || SESSION_SECRET.startsWith('replace-with'))) throw new Error('Set a strong SESSION_SECRET in .env before production.');
+if (PROD) {
+  let publicUrl;
+  try { publicUrl = new URL(APP_BASE_URL); } catch { throw new Error('Set APP_BASE_URL to the public HTTPS website URL before production.'); }
+  if (publicUrl.protocol !== 'https:' || ['localhost', '127.0.0.1', '::1'].includes(publicUrl.hostname)) throw new Error('Production APP_BASE_URL must use the public HTTPS domain.');
+  if (!DATABASE_URL) throw new Error('Set DATABASE_URL to the managed production PostgreSQL connection string.');
+  if (!GOOGLE_CLIENT_ID || !ADMIN_EMAILS.size) throw new Error('Set GOOGLE_CLIENT_ID and ADMIN_EMAILS before production.');
+  if (!(SMTP_HOST && SMTP_USER && SMTP_PASS)) throw new Error('Set SMTP_HOST, SMTP_USER, and SMTP_PASS before production email notifications.');
+  if (!(BANK.bankId && BANK.accountNo && BANK.accountName)) throw new Error('Set BANK_ID, BANK_ACCOUNT_NO, and BANK_ACCOUNT_NAME before production payments.');
+  for (const origin of WEB_ORIGINS) {
+    let parsed;
+    try { parsed = new URL(origin); } catch { throw new Error('WEB_ORIGINS contains an invalid origin.'); }
+    if (parsed.protocol !== 'https:') throw new Error('Production WEB_ORIGINS entries must use HTTPS.');
+  }
+}
+if (!process.env.SESSION_SECRET) console.warn('WARNING: Set SESSION_SECRET in .env before deploying.');
+if (!ADMIN_EMAILS.size) console.warn('WARNING: Admin access is disabled until studio emails are added to ADMIN_EMAILS.');
+if (!(SMTP_HOST && SMTP_USER && SMTP_PASS)) console.warn('WARNING: Email notices will stay queued until SMTP_HOST, SMTP_USER, and SMTP_PASS are configured.');
+if (Boolean(VAPID_PUBLIC_KEY) !== Boolean(VAPID_PRIVATE_KEY)) console.warn('WARNING: Web Push needs both VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY.');
+if (!PUSH_ENABLED) console.warn('WARNING: Browser push is disabled until VAPID keys are configured.');
+if (PUSH_ENABLED) webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
+
+const pool = new Pool({ ...postgresConfig, max: 10, idleTimeoutMillis: 30000, connectionTimeoutMillis: 5000 });
+const mailTransport = SMTP_HOST && SMTP_USER && SMTP_PASS ? nodemailer.createTransport({
+  host: SMTP_HOST, port: SMTP_PORT, secure: SMTP_SECURE,
+  auth: { user: SMTP_USER, pass: SMTP_PASS },
+  connectionTimeout: 10000, greetingTimeout: 10000, socketTimeout: 15000
+}) : null;
+const rates = new Map();
+let googleKeysCache = { expires: 0, keys: [] };
+
+function loadEnv(file) {
+  if (!fs.existsSync(file)) return;
+  for (const raw of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
+    const line = raw.trim(); if (!line || line.startsWith('#')) continue;
+    const at = line.indexOf('='); if (at < 1) continue;
+    const key = line.slice(0, at).trim(); let value = line.slice(at + 1).trim();
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) value = value.slice(1, -1);
+    if (!process.env[key]) process.env[key] = value;
+  }
+}
+function normalizeEmail(value) { return String(value || '').trim().toLowerCase(); }
+const ORDER_OPTION_LABELS = { rush: 'Làm gấp (+30%)', src: 'Giao file nguồn', rev: 'Sửa thêm 2 lần' };
+const DAY_MS = 24 * 60 * 60 * 1000;
+function normalizeOrderOptions(value) {
+  if (value == null) return [];
+  if (!Array.isArray(value) || value.length > Object.keys(ORDER_OPTION_LABELS).length) fail(400, 'Tuỳ chọn đơn hàng không hợp lệ.');
+  const seen = new Set();
+  for (const option of value) {
+    if (typeof option !== 'string' || !Object.hasOwn(ORDER_OPTION_LABELS, option) || seen.has(option)) fail(400, 'Tuỳ chọn đơn hàng không hợp lệ.');
+    seen.add(option);
+  }
+  return [...seen];
+}
+function calculateOrderPrice(service, packageName, optionKeys) {
+  if (!Object.hasOwn(PRICING, service)) fail(400, 'Dịch vụ không hợp lệ. Hãy tải lại trang.');
+  const packages = PRICING[service];
+  if (packages === null) {
+    if (packageName !== 'Theo yêu cầu') fail(400, 'Gói dịch vụ không hợp lệ.');
+    return null;
+  }
+  const selected = packages.find(item => item[0] === packageName);
+  if (!selected) fail(400, 'Gói dịch vụ không hợp lệ. Hãy chọn lại gói.');
+  return Math.round(selected[1] * (optionKeys.includes('rush') ? 1.3 : 1));
+}
+function parseVietnamSlot(dateValue, timeValue, label) {
+  const date = String(dateValue || ''), time = String(timeValue || '');
+  const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
+  const timeMatch = /^(\d{2}):00$/.exec(time);
+  if (!dateMatch || !timeMatch) fail(400, `${label} không hợp lệ.`);
+  const year = Number(dateMatch[1]), month = Number(dateMatch[2]), day = Number(dateMatch[3]), hour = Number(timeMatch[1]);
+  const calendar = new Date(Date.UTC(year, month - 1, day));
+  if (calendar.getUTCFullYear() !== year || calendar.getUTCMonth() !== month - 1 || calendar.getUTCDate() !== day || hour < 8 || hour > 20) fail(400, `${label} không hợp lệ.`);
+  const dayOrdinal = Math.floor(calendar.getTime() / DAY_MS);
+  if (calendar.getUTCDay() === 0) fail(400, 'Không thể đặt lịch vào Chủ nhật.');
+  return { date, time, dayOrdinal, timestamp: Date.UTC(year, month - 1, day, hour) - 7 * 60 * 60 * 1000 };
+}
+function vietnamTodayOrdinal() {
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Ho_Chi_Minh', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date());
+  const fields = Object.fromEntries(parts.map(part => [part.type, part.value]));
+  return Math.floor(Date.UTC(Number(fields.year), Number(fields.month) - 1, Number(fields.day)) / DAY_MS);
+}
+function validateOrderSchedule(d1, h1, d2, h2) {
+  const start = parseVietnamSlot(d1, h1, 'Thời gian bắt đầu'), due = parseVietnamSlot(d2, h2, 'Hạn giao');
+  if (start.timestamp <= Date.now()) fail(400, 'Thời gian bắt đầu đã qua. Hãy chọn giờ khác.');
+  if (due.timestamp <= start.timestamp) fail(400, 'Hạn giao phải sau thời điểm bắt đầu.');
+  if (start.dayOrdinal > vietnamTodayOrdinal() + 59) fail(400, 'Ngày bắt đầu chỉ được chọn trong vòng 60 ngày tới.');
+  if (due.dayOrdinal - start.dayOrdinal > 59) fail(400, 'Hạn giao chỉ được chọn tối đa 59 ngày sau ngày bắt đầu.');
+  return { start, due };
+}
+function publicUser(row) {
+  return row ? { id: row.id, email: row.email, name: row.name, phone: row.phone || '', picture: row.picture || '', method: row.method, role: row.role === 'admin' && ADMIN_EMAILS.has(normalizeEmail(row.email)) && row.session_method === 'Google' ? 'admin' : 'customer', created: row.created || row.created_at } : null;
+}
+function fail(status, message) { const e = new Error(message); e.status = status; throw e; }
+function hmac(value) { return crypto.createHmac('sha256', SESSION_SECRET).update(value).digest('base64url'); }
+function safeEqual(a, b) {
+  const x = Buffer.from(String(a)); const y = Buffer.from(String(b));
+  return x.length === y.length && crypto.timingSafeEqual(x, y);
+}
+function cookieHeader(name, value, maxAge) { return `${name}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${PROD ? '; Secure' : ''}`; }
+function parseCookies(header) {
+  const out = {};
+  for (const part of String(header || '').split(';')) { const i = part.indexOf('='); if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim()); }
+  return out;
+}
+async function sessionUser(req) {
+  const value = parseCookies(req.headers.cookie).f4t_session || '';
+  const i = value.lastIndexOf('.'); if (i < 1) return null;
+  const sid = value.slice(0, i), sig = value.slice(i + 1); if (!safeEqual(sig, hmac(sid))) return null;
+  const tokenHash = crypto.createHash('sha256').update(sid).digest('hex');
+  const result = await pool.query(`SELECT u.id,u.email,u.name,u.phone,u.picture,u.method,u.role,u.created_at,
+      s.auth_method AS session_method FROM sessions s JOIN users u ON u.id=s.user_id
+      WHERE s.token_hash=$1 AND s.expires_at > $2
+        AND (s.auth_method='Google' OR u.email_verified=TRUE)`, [tokenHash, Date.now()]);
+  return result.rows[0] || null;
+}
+async function createSession(res, userId, authMethod) {
+  const sid = crypto.randomBytes(32).toString('base64url'); const expires = Date.now() + 7 * 24 * 60 * 60 * 1000;
+  await pool.query('INSERT INTO sessions(token_hash,user_id,expires_at,auth_method) VALUES($1,$2,$3,$4)', [crypto.createHash('sha256').update(sid).digest('hex'), userId, expires, authMethod === 'Google' ? 'Google' : 'Email']);
+  res.setHeader('Set-Cookie', cookieHeader('f4t_session', `${sid}.${hmac(sid)}`, 7 * 24 * 60 * 60));
+}
+async function clearSession(req, res) {
+  const value = parseCookies(req.headers.cookie).f4t_session || ''; const i = value.lastIndexOf('.');
+  if (i > 0 && safeEqual(value.slice(i + 1), hmac(value.slice(0, i)))) {
+    await pool.query('DELETE FROM sessions WHERE token_hash=$1', [crypto.createHash('sha256').update(value.slice(0, i)).digest('hex')]);
+  }
+  res.setHeader('Set-Cookie', cookieHeader('f4t_session', '', 0));
+}
+function json(res, status, data) {
+  const body = JSON.stringify(data);
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body), 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }); res.end(body);
+}
+function escapeHtml(value) {
+  return String(value == null ? '' : value).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+}
+function formatMoney(value) {
+  const amount = Number(value);
+  return Number.isFinite(amount) ? `${amount.toLocaleString('vi-VN', { maximumFractionDigits: 0 })} ₫` : 'Chờ báo giá';
+}
+async function sendNotificationMail(options) {
+  if (!mailTransport) throw new Error('SMTP is not configured.');
+  if (!options.to) throw new Error('Email recipient is empty.');
+  const result = await mailTransport.sendMail({ from: MAIL_FROM, ...options });
+  if (result.rejected && result.rejected.length) throw new Error('SMTP rejected one or more recipients.');
+}
+async function enqueueEmail(db, dedupeKey, options) {
+  if (!options || !options.to) return;
+  await db.query('INSERT INTO email_outbox(dedupe_key,payload) VALUES($1,$2::jsonb) ON CONFLICT(dedupe_key) DO NOTHING', [dedupeKey, JSON.stringify(options)]);
+}
+async function enqueueAdminPush(db, dedupeKey, payload) {
+  if (!PUSH_ENABLED || !ADMIN_EMAILS.size) return;
+  const sql = "INSERT INTO push_outbox(dedupe_key,endpoint,payload) " +
+    "SELECT $1 || ':' || s.endpoint, s.endpoint, $2::jsonb FROM push_subscriptions s " +
+    "JOIN users u ON u.id=s.user_id WHERE u.role='admin' AND lower(u.email)=ANY($3::text[]) " +
+    "ON CONFLICT(dedupe_key) DO NOTHING";
+  await db.query(sql, [dedupeKey, JSON.stringify(payload), [...ADMIN_EMAILS]]);
+}
+async function claimEmailBatch() {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const sql = "WITH picked AS (SELECT id FROM email_outbox WHERE (status='pending' AND next_attempt_at<=NOW()) OR (status='processing' AND locked_at<NOW()-INTERVAL '10 minutes') ORDER BY id LIMIT 5 FOR UPDATE SKIP LOCKED) " +
+      "UPDATE email_outbox e SET status='processing',locked_at=NOW(),updated_at=NOW() FROM picked WHERE e.id=picked.id RETURNING e.id,e.payload,e.attempts";
+    const result = await client.query(sql);
+    await client.query('COMMIT'); return result.rows;
+  } catch (error) { try { await client.query('ROLLBACK'); } catch {} throw error; } finally { client.release(); }
+}
+async function claimPushBatch() {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const sql = "WITH picked AS (SELECT q.id,s.endpoint,s.p256dh,s.auth FROM push_outbox q JOIN push_subscriptions s ON s.endpoint=q.endpoint " +
+      "WHERE (q.status='pending' AND q.next_attempt_at<=NOW()) OR (q.status='processing' AND q.locked_at<NOW()-INTERVAL '10 minutes') " +
+      "ORDER BY q.id LIMIT 10 FOR UPDATE OF q SKIP LOCKED), locked AS (UPDATE push_outbox q SET status='processing',locked_at=NOW(),updated_at=NOW() " +
+      "FROM picked WHERE q.id=picked.id RETURNING q.id,q.endpoint,q.payload,q.attempts) " +
+      "SELECT locked.*,picked.p256dh,picked.auth FROM locked JOIN picked ON picked.id=locked.id";
+    const result = await client.query(sql);
+    await client.query('COMMIT'); return result.rows;
+  } catch (error) { try { await client.query('ROLLBACK'); } catch {} throw error; } finally { client.release(); }
+}
+async function drainEmailOutbox() {
+  const rows = await claimEmailBatch();
+  await Promise.all(rows.map(async row => {
+    try {
+      await sendNotificationMail(row.payload);
+      await pool.query("UPDATE email_outbox SET status='sent',payload='{}'::jsonb,sent_at=NOW(),locked_at=NULL,last_error='',updated_at=NOW() WHERE id=$1", [row.id]);
+      console.info('Email outbox delivered:', row.id);
+    } catch (error) {
+      const sql = "UPDATE email_outbox SET status='pending',attempts=attempts+1,locked_at=NULL,next_attempt_at=NOW()+make_interval(secs=>LEAST(21600::double precision,30*power(2,LEAST(attempts,10)))),last_error=$2,updated_at=NOW() WHERE id=$1";
+      await pool.query(sql, [row.id, String(error.message || error).slice(0,800)]);
+      console.error('Email outbox retry scheduled:', row.id, String(error.message || error).slice(0,250));
+    }
+  }));
+}
+async function drainPushOutbox() {
+  if (!PUSH_ENABLED) return;
+  const rows = await claimPushBatch();
+  await Promise.all(rows.map(async row => {
+    try {
+      const sub = { endpoint: row.endpoint, keys: { p256dh: row.p256dh, auth: row.auth } };
+      await webpush.sendNotification(sub, JSON.stringify(row.payload), { TTL: 86400 });
+      await pool.query("UPDATE push_outbox SET status='sent',sent_at=NOW(),locked_at=NULL,last_error='',updated_at=NOW() WHERE id=$1", [row.id]);
+    } catch (error) {
+      if (error.statusCode === 404 || error.statusCode === 410) {
+        await pool.query('DELETE FROM push_subscriptions WHERE endpoint=$1', [row.endpoint]);
+        console.info('Removed expired browser push subscription.'); return;
+      }
+      const sql = "UPDATE push_outbox SET status='pending',attempts=attempts+1,locked_at=NULL,next_attempt_at=NOW()+make_interval(secs=>LEAST(21600::double precision,30*power(2,LEAST(attempts,10)))),last_error=$2,updated_at=NOW() WHERE id=$1";
+      await pool.query(sql, [row.id, String(error.message || error).slice(0,800)]);
+      console.error('Push outbox retry scheduled:', row.id, String(error.message || error).slice(0,250));
+    }
+  }));
+}
+let emailWorkerBusy = false, pushWorkerBusy = false;
+async function runEmailWorker() { if (emailWorkerBusy) return; emailWorkerBusy=true; try { await drainEmailOutbox(); } catch (error) { console.error('Email outbox worker failed:', error.message); } finally { emailWorkerBusy=false; } }
+async function runPushWorker() { if (pushWorkerBusy) return; pushWorkerBusy=true; try { await drainPushOutbox(); } catch (error) { console.error('Push outbox worker failed:', error.message); } finally { pushWorkerBusy=false; } }
+function notifyAdminsNewOrder(order) {
+  const recipients = [...ADMIN_EMAILS];
+  if (!recipients.length) return null;
+  const rows = [
+    ['Mã đơn', order.id], ['Khách hàng', order.customer_name], ['Email khách', order.customer_email],
+    ['Công việc', order.title], ['Dịch vụ / gói', `${order.service || ''} · ${order.package_name || ''}`],
+    ['Giá', order.price == null ? 'Chờ báo giá riêng' : formatMoney(order.price)],
+    ['Thời gian', `${order.payload?.d1 || ''} ${order.payload?.h1 || ''} → ${order.payload?.d2 || ''} ${order.payload?.h2 || ''}`],
+    ['Trạng thái', order.status]
+  ];
+  const details = rows.map(([label, value]) => `<tr><th style="text-align:left;padding:6px 12px 6px 0">${escapeHtml(label)}</th><td style="padding:6px 0">${escapeHtml(value)}</td></tr>`).join('');
+  return {
+    to: recipients.join(','), subject: `[F4T Studio] Có đơn đặt lịch mới ${order.id}`,
+    text: `Có đơn đặt lịch mới.\n${rows.map(([label, value]) => `${label}: ${value}`).join('\n')}\nĐăng nhập trang quản trị F4T Studio để xem và xử lý đơn.`,
+    html: `<div style="font-family:Arial,sans-serif;color:#20202a;max-width:620px;margin:auto"><h2>F4T Studio · Có đơn đặt lịch mới</h2><p>Khách hàng vừa gửi một đơn đặt lịch.</p><table>${details}</table><p>Đăng nhập trang quản trị F4T Studio để xem và xử lý đơn.</p></div>`
+  };
+}
+function notifyCustomerOrderCompleted(email, customerName, order) {
+  if (!email) return null;
+  const title = order.title || 'đơn dịch vụ';
+  const subject = `[F4T Studio] Đơn ${order.id} đã hoàn thành`;
+  const text = `Chào ${customerName || 'bạn'},\n\nF4T Studio đã hoàn thành đơn ${order.id} (${title}). Cảm ơn bạn đã sử dụng dịch vụ của F4T Studio.`;
+  const html = `<div style="font-family:Arial,sans-serif;color:#20202a;max-width:620px;margin:auto"><h2>Đơn hàng đã hoàn thành</h2><p>Chào ${escapeHtml(customerName || 'bạn')},</p><p>F4T Studio đã hoàn thành đơn dịch vụ của bạn.</p><p><b>Mã đơn:</b> ${escapeHtml(order.id)}<br><b>Công việc:</b> ${escapeHtml(title)}</p><p>Cảm ơn bạn đã sử dụng dịch vụ của F4T Studio.</p></div>`;
+  return { to: email, subject, text, html };
+}
+function sendPasswordResetEmail(email, customerName, rawToken) {
+  const resetUrl = `${APP_BASE_URL}/#reset?token=${encodeURIComponent(rawToken)}`;
+  const greeting = customerName || 'bạn';
+  return {
+    to: email,
+    subject: '[F4T Studio] Đặt lại mật khẩu tài khoản',
+    text: `Chào ${greeting},\n\nMở liên kết sau để đặt mật khẩu mới (liên kết hết hạn sau 24 giờ và chỉ dùng được một lần):\n${resetUrl}\n\nNếu bạn không yêu cầu, hãy bỏ qua email này.`,
+    html: `<div style="font-family:Arial,sans-serif;color:#20202a;max-width:620px;margin:auto"><h2>Đặt lại mật khẩu F4T Studio</h2><p>Chào ${escapeHtml(greeting)},</p><p>Nhấn nút dưới đây để tạo mật khẩu mới. Liên kết có hiệu lực trong 24 giờ và chỉ dùng được một lần.</p><p><a href="${escapeHtml(resetUrl)}" style="display:inline-block;padding:12px 18px;border-radius:9px;background:#8b75ff;color:#fff;text-decoration:none;font-weight:bold">Đặt lại mật khẩu</a></p><p>Nếu bạn không yêu cầu đặt lại mật khẩu, hãy bỏ qua email này.</p></div>`
+  };
+}
+function sendEmailVerification(email, customerName, rawToken) {
+  const verifyUrl = `${APP_BASE_URL}/#verify-email?token=${encodeURIComponent(rawToken)}`;
+  const greeting = customerName || 'bạn';
+  return {
+    to: email,
+    subject: '[F4T Studio] Xác minh email tài khoản',
+    text: `Chào ${greeting},\n\nMở liên kết sau để xác minh địa chỉ email và kích hoạt tài khoản F4T Studio. Liên kết hết hạn sau 24 giờ và chỉ dùng được một lần:\n${verifyUrl}\n\nNếu bạn không tạo tài khoản này, hãy bỏ qua email.`,
+    html: `<div style="font-family:Arial,sans-serif;color:#20202a;max-width:620px;margin:auto"><h2>Xác minh email F4T Studio</h2><p>Chào ${escapeHtml(greeting)},</p><p>Nhấn nút dưới đây để xác minh địa chỉ email và kích hoạt tài khoản. Liên kết có hiệu lực trong 24 giờ và chỉ dùng được một lần.</p><p><a href="${escapeHtml(verifyUrl)}" style="display:inline-block;padding:12px 18px;border-radius:9px;background:#8b75ff;color:#fff;text-decoration:none;font-weight:bold">Xác minh email</a></p><p>Nếu bạn không tạo tài khoản này, hãy bỏ qua email.</p></div>`
+  };
+}
+async function queueEmailVerification(client, account) {
+  const rawToken = crypto.randomBytes(32).toString('base64url');
+  const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+  await client.query('DELETE FROM email_verification_tokens WHERE user_id=$1', [account.id]);
+  await client.query('INSERT INTO email_verification_tokens(token_hash,user_id,expires_at) VALUES($1,$2,$3)', [tokenHash, account.id, Date.now() + 24 * 60 * 60_000]);
+  await enqueueEmail(client, 'email-verification:' + tokenHash, sendEmailVerification(account.email, account.name, rawToken));
+}
+async function bodyJson(req) {
+  let body = ''; for await (const chunk of req) { body += chunk; if (body.length > 1_000_000) fail(413, 'Yêu cầu quá lớn.'); }
+  if (!body) return {}; try { return JSON.parse(body); } catch { fail(400, 'Dữ liệu JSON không hợp lệ.'); }
+}
+function requireUser(user) { if (!user) fail(401, 'Vui lòng đăng nhập để tiếp tục.'); }
+function requireAdmin(user) { requireUser(user); if (user.role !== 'admin' || user.session_method !== 'Google' || !ADMIN_EMAILS.has(normalizeEmail(user.email))) fail(403, 'Chỉ thành viên studio đăng nhập bằng Google đã xác minh mới được quản trị.'); }
+function orderPublic(row) {
+  if (!row) return null;
+  const payload = typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload;
+  const iso = value => value ? new Date(value).toISOString() : null;
+  return { ...payload, id: row.id, status: row.status, paid: row.paid_at ? { method: 'Chuyển khoản QR (admin đã xác nhận)', at: iso(row.paid_at), amount: row.price } : null, paymentSubmittedAt: iso(row.payment_submitted_at), acceptedAt: iso(row.accepted_at), startedAt: iso(row.started_at), completedAt: iso(row.completed_at), cancelledAt: iso(row.cancelled_at), created: iso(row.created_at), customerEmail: row.customer_email, customerName: row.customer_name };
+}
+function rateLimit(req, bucket, limit) {
+  const key = `${bucket}:${req.socket.remoteAddress || 'unknown'}`, now = Date.now(); const item = rates.get(key) || { start: now, count: 0 };
+  if (now - item.start > 15 * 60_000) { item.start = now; item.count = 0; }
+  item.count++; rates.set(key, item); if (item.count > limit) fail(429, 'Thử lại sau ít phút.');
+}
+function hashPassword(password) { const salt = crypto.randomBytes(16); return `scrypt$${salt.toString('base64url')}$${crypto.scryptSync(password, salt, 64).toString('base64url')}`; }
+function verifyPassword(password, stored) {
+  const [kind, saltText, hashText] = String(stored).split('$'); if (kind !== 'scrypt') return false;
+  const expected = Buffer.from(hashText, 'base64url'), actual = crypto.scryptSync(password, Buffer.from(saltText, 'base64url'), expected.length); return safeEqual(actual, expected);
+}
+function base64urlJson(value) { return JSON.parse(Buffer.from(value, 'base64url').toString('utf8')); }
+async function googleKeys() {
+  if (googleKeysCache.expires > Date.now()) return googleKeysCache.keys;
+  const response = await fetch('https://www.googleapis.com/oauth2/v3/certs'); if (!response.ok) fail(503, 'Không xác minh được Google lúc này.');
+  const body = await response.json(); const maxAge = Number((response.headers.get('cache-control') || '').match(/max-age=(\d+)/)?.[1] || 3600);
+  googleKeysCache = { keys: body.keys || [], expires: Date.now() + maxAge * 1000 }; return googleKeysCache.keys;
+}
+async function verifyGoogleCredential(token) {
+  const parts = token.split('.'); if (parts.length !== 3) fail(401, 'Thông tin đăng nhập Google không hợp lệ.');
+  let header, claims; try { header = base64urlJson(parts[0]); claims = base64urlJson(parts[1]); } catch { fail(401, 'Thông tin đăng nhập Google không hợp lệ.'); }
+  if (header.alg !== 'RS256' || !header.kid) fail(401, 'Chữ ký Google không hợp lệ.');
+  let jwk = (await googleKeys()).find(key => key.kid === header.kid);
+  if (!jwk) { googleKeysCache.expires = 0; jwk = (await googleKeys()).find(key => key.kid === header.kid); if (!jwk) fail(401, 'Không xác minh được chữ ký Google.'); }
+  const key = crypto.createPublicKey({ key: jwk, format: 'jwk' });
+  const valid = crypto.verify('RSA-SHA256', Buffer.from(`${parts[0]}.${parts[1]}`), key, Buffer.from(parts[2], 'base64url'));
+  const now = Math.floor(Date.now() / 1000);
+  if (!valid || !['accounts.google.com', 'https://accounts.google.com'].includes(claims.iss) || claims.aud !== GOOGLE_CLIENT_ID || claims.exp < now || claims.iat > now + 60 || String(claims.email_verified) !== 'true') fail(401, 'Không xác minh được tài khoản Google.');
+  return claims;
+}
+
+async function api(req, res, url) {
+  if (url.pathname === '/api/health' && req.method === 'GET') {
+    await pool.query('SELECT 1'); return json(res, 200, { ok: true, service: 'f4t-studio', database: 'postgresql' });
+  }
+  if (url.pathname === '/api/config' && req.method === 'GET') return json(res, 200, { googleClientId: GOOGLE_CLIENT_ID, payment: BANK });
+  if (url.pathname === '/api/push/config' && req.method === 'GET') return json(res, 200, { enabled: PUSH_ENABLED, publicKey: PUSH_ENABLED ? VAPID_PUBLIC_KEY : '' });
+  const user = await sessionUser(req);
+  if (url.pathname === '/api/auth/me' && req.method === 'GET') return json(res, 200, { user: publicUser(user) });
+
+  if (url.pathname === '/api/auth/register' && req.method === 'POST') {
+    rateLimit(req, 'register', 8);
+    const b = await bodyJson(req), email = normalizeEmail(b.email), name = String(b.name || '').trim(), password = String(b.password || '');
+    if (!/^\S+@\S+\.\S+$/.test(email)) fail(400, 'Email không hợp lệ.');
+    if (name.length < 2 || name.length > 80) fail(400, 'Tên cần từ 2 đến 80 ký tự.');
+    if (password.length < 8 || password.length > 200) fail(400, 'Mật khẩu cần ít nhất 8 ký tự.');
+    if (ADMIN_EMAILS.has(email)) fail(403, 'Tài khoản thành viên studio phải đăng nhập bằng Google đã xác minh.');
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const inserted = await client.query(`INSERT INTO users(email,name,password_hash,role,email_verified)
+        VALUES($1,$2,$3,'customer',FALSE) ON CONFLICT(email) DO NOTHING
+        RETURNING id,email,name,password_hash,email_verified`, [email, name, hashPassword(password)]);
+      let account = inserted.rows[0];
+      if (!account) {
+        const existing = await client.query('SELECT id,email,name,password_hash,email_verified FROM users WHERE email=$1 FOR UPDATE', [email]);
+        account = existing.rows[0];
+      }
+      if (account && account.password_hash && !account.email_verified) await queueEmailVerification(client, account);
+      await client.query('COMMIT');
+      return json(res, 202, { ok: true, message: 'Nếu địa chỉ email đủ điều kiện, liên kết xác minh sẽ được gửi. Hãy kiểm tra hộp thư đến và thư rác.' });
+    } catch (error) { try { await client.query('ROLLBACK'); } catch {} throw error; } finally { client.release(); }
+  }
+  if (url.pathname === '/api/auth/resend-verification' && req.method === 'POST') {
+    rateLimit(req, 'email-verification-resend', 4);
+    const b = await bodyJson(req), email = normalizeEmail(b.email);
+    if (/^\S+@\S+\.\S+$/.test(email)) {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const result = await client.query(`SELECT id,email,name FROM users
+          WHERE email=$1 AND password_hash IS NOT NULL AND email_verified=FALSE FOR UPDATE`, [email]);
+        if (result.rowCount) await queueEmailVerification(client, result.rows[0]);
+        await client.query('COMMIT');
+      } catch (error) { try { await client.query('ROLLBACK'); } catch {} throw error; } finally { client.release(); }
+    }
+    return json(res, 200, { ok: true, message: 'Nếu tài khoản cần xác minh, liên kết mới sẽ được gửi đến email đó.' });
+  }
+  if (url.pathname === '/api/auth/verify-email' && req.method === 'POST') {
+    rateLimit(req, 'email-verification-submit', 10);
+    const b = await bodyJson(req), rawToken = String(b.token || '');
+    if (rawToken.length < 32 || rawToken.length > 200) fail(400, 'Liên kết xác minh không hợp lệ hoặc đã hết hạn.');
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex'), client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await client.query(`SELECT t.user_id FROM email_verification_tokens t
+        JOIN users u ON u.id=t.user_id
+        WHERE t.token_hash=$1 AND t.expires_at>$2 AND u.password_hash IS NOT NULL AND u.email_verified=FALSE
+        FOR UPDATE OF t,u`, [tokenHash, Date.now()]);
+      if (!result.rowCount) { await client.query('ROLLBACK'); fail(400, 'Liên kết xác minh không hợp lệ, đã hết hạn hoặc đã được sử dụng.'); }
+      const userId = result.rows[0].user_id;
+      await client.query('UPDATE users SET email_verified=TRUE WHERE id=$1', [userId]);
+      await client.query('DELETE FROM email_verification_tokens WHERE user_id=$1', [userId]);
+      await client.query("DELETE FROM sessions WHERE user_id=$1 AND auth_method='Email'", [userId]);
+      await client.query('COMMIT');
+      return json(res, 200, { ok: true, message: 'Email đã được xác minh. Bây giờ bạn có thể đăng nhập.' });
+    } catch (error) { try { await client.query('ROLLBACK'); } catch {} throw error; } finally { client.release(); }
+  }
+  if (url.pathname === '/api/auth/login' && req.method === 'POST') {
+    rateLimit(req, 'login', 12);
+    const b = await bodyJson(req), email = normalizeEmail(b.email), password = String(b.password || '');
+    if (ADMIN_EMAILS.has(email)) fail(403, 'Tài khoản thành viên studio phải đăng nhập bằng Google đã xác minh.');
+    const result = await pool.query('SELECT * FROM users WHERE email=$1', [email]); const row = result.rows[0];
+    if (!row || !row.password_hash || !verifyPassword(password, row.password_hash)) fail(401, 'Email hoặc mật khẩu chưa đúng.');
+    if (!row.email_verified) return json(res, 403, { error: 'Bạn cần xác minh email trước khi đăng nhập. Hãy kiểm tra thư hoặc gửi lại liên kết.', code: 'EMAIL_NOT_VERIFIED' });
+    const updated = await pool.query(`UPDATE users SET role='customer' WHERE id=$1 RETURNING id,email,name,phone,picture,method,role,created_at`, [row.id]);
+    await createSession(res, row.id, 'Email'); return json(res, 200, { user: publicUser(updated.rows[0]) });
+  }
+  if (url.pathname === '/api/auth/google' && req.method === 'POST') {
+    rateLimit(req, 'google', 12); if (!GOOGLE_CLIENT_ID) fail(503, 'Chưa cấu hình Google Client ID trên máy chủ.');
+    const b = await bodyJson(req), claims = await verifyGoogleCredential(String(b.credential || ''));
+    if (claims.aud !== GOOGLE_CLIENT_ID || !claims.email || String(claims.email_verified) !== 'true') fail(401, 'Tài khoản Google chưa được xác minh cho ứng dụng này.');
+    const email = normalizeEmail(claims.email), role = ADMIN_EMAILS.has(email) ? 'admin' : 'customer';
+    const result = await pool.query(`INSERT INTO users(email,name,picture,method,role,email_verified) VALUES($1,$2,$3,'Google',$4,TRUE)
+      ON CONFLICT(email) DO UPDATE SET name=EXCLUDED.name,picture=COALESCE(NULLIF(EXCLUDED.picture,''),users.picture),method='Google',role=EXCLUDED.role,
+      password_hash=CASE WHEN EXCLUDED.role='admin' THEN NULL ELSE users.password_hash END,email_verified=TRUE
+      RETURNING id,email,name,phone,picture,method,role,created_at`, [email, String(claims.name || email.split('@')[0]).slice(0, 80), String(claims.picture || ''), role]);
+    const row = result.rows[0]; await createSession(res, row.id, 'Google'); return json(res, 200, { user: publicUser({ ...row, session_method: 'Google' }) });
+  }
+  if (url.pathname === '/api/auth/logout' && req.method === 'POST') { await clearSession(req, res); return json(res, 200, { ok: true }); }
+  if (url.pathname === '/api/auth/profile' && req.method === 'PATCH') {
+    requireUser(user); const b = await bodyJson(req), name = String(b.name || '').trim(), phone = String(b.phone || '').trim();
+    if (name.length < 2 || name.length > 80) fail(400, 'Tên cần từ 2 đến 80 ký tự.');
+    if (phone && !/^[0-9+\s().-]{8,20}$/.test(phone)) fail(400, 'Số điện thoại không hợp lệ.');
+    const result = await pool.query('UPDATE users SET name=$1,phone=$2 WHERE id=$3 RETURNING id,email,name,phone,picture,method,role,created_at', [name, phone, user.id]);
+    return json(res, 200, { user: publicUser({ ...result.rows[0], session_method: user.session_method }) });
+  }
+  if (url.pathname === '/api/auth/forgot-password' && req.method === 'POST') {
+    rateLimit(req, 'password-reset', 5);
+    const b = await bodyJson(req), email = normalizeEmail(b.email);
+    if (/^\S+@\S+\.\S+$/.test(email)) {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const result = await client.query('SELECT id,email,name FROM users WHERE email=$1 AND password_hash IS NOT NULL AND email_verified=TRUE', [email]);
+        const account = result.rows[0];
+        if (account) {
+          const rawToken = crypto.randomBytes(32).toString('base64url');
+          const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+          await client.query('DELETE FROM password_reset_tokens WHERE user_id=$1', [account.id]);
+          await client.query('INSERT INTO password_reset_tokens(token_hash,user_id,expires_at) VALUES($1,$2,$3)', [tokenHash, account.id, Date.now() + 24 * 60 * 60_000]);
+          await enqueueEmail(client, 'password-reset:' + tokenHash, sendPasswordResetEmail(account.email, account.name, rawToken));
+        }
+        await client.query('COMMIT');
+      } catch (error) { try { await client.query('ROLLBACK'); } catch {} throw error; } finally { client.release(); }
+    }
+    return json(res, 200, { ok: true, message: 'Nếu email có tài khoản phù hợp, hướng dẫn đặt lại mật khẩu sẽ được gửi đến email đó.' });
+  }
+  if (url.pathname === '/api/auth/reset-password' && req.method === 'POST') {
+    rateLimit(req, 'password-reset-submit', 10);
+    const b = await bodyJson(req), rawToken = String(b.token || ''), password = String(b.password || '');
+    if (rawToken.length < 32 || rawToken.length > 200) fail(400, 'Liên kết đặt lại mật khẩu không hợp lệ hoặc đã hết hạn.');
+    if (password.length < 8 || password.length > 200 || !/\d/.test(password) || !/[^A-Za-z0-9\s]/.test(password)) {
+      fail(400, 'Mật khẩu cần ít nhất 8 ký tự, có chữ số và ký tự đặc biệt.');
+    }
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex'), client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await client.query(`SELECT t.user_id FROM password_reset_tokens t
+        JOIN users u ON u.id=t.user_id
+        WHERE t.token_hash=$1 AND t.expires_at>$2 AND u.password_hash IS NOT NULL
+        FOR UPDATE OF t`, [tokenHash, Date.now()]);
+      if (!result.rowCount) { await client.query('ROLLBACK'); fail(400, 'Liên kết đặt lại mật khẩu không hợp lệ hoặc đã hết hạn.'); }
+      const userId = result.rows[0].user_id;
+      await client.query('UPDATE users SET password_hash=$1 WHERE id=$2', [hashPassword(password), userId]);
+      await client.query('DELETE FROM password_reset_tokens WHERE user_id=$1', [userId]);
+      await client.query('DELETE FROM email_verification_tokens WHERE user_id=$1', [userId]);
+      await client.query('DELETE FROM sessions WHERE user_id=$1', [userId]);
+      await client.query('COMMIT');
+      return json(res, 200, { ok: true, message: 'Đặt lại mật khẩu thành công. Hãy đăng nhập lại.' });
+    } catch (error) { try { await client.query('ROLLBACK'); } catch {} throw error; } finally { client.release(); }
+  }
+
+  if (url.pathname === '/api/orders' && req.method === 'GET') {
+    requireUser(user); const result = await pool.query('SELECT * FROM orders WHERE user_id=$1 ORDER BY created_at DESC', [user.id]);
+    return json(res, 200, { orders: result.rows.map(orderPublic) });
+  }
+  if (url.pathname === '/api/orders' && req.method === 'POST') {
+    requireUser(user);
+    const b = await bodyJson(req), title = String(b.title || '').trim(), service = String(b.job || '').trim(), packageName = String(b.pkg || '').trim();
+    if (!title || title.length > 160 || !service || service.length > 100 || !packageName || packageName.length > 100) fail(400, 'Thiếu tên công việc, dịch vụ hoặc gói.');
+    const optionKeys = normalizeOrderOptions(b.opts), price = calculateOrderPrice(service, packageName, optionKeys);
+    if (Object.hasOwn(b, 'price') && b.price !== null && (price === null || !Number.isSafeInteger(Number(b.price)) || Number(b.price) !== price)) fail(409, 'Giá đơn không khớp với bảng giá hiện tại. Hãy tải lại trang và kiểm tra đơn.');
+    if (price === null && Object.hasOwn(b, 'price') && b.price !== null) fail(409, 'Đơn cần báo giá không thể có giá cố định.');
+    const channel = String(b.contactChannel || ''); if (!['email', 'zalo'].includes(channel)) fail(400, 'Kênh liên hệ không hợp lệ.');
+    const contact = String(b.contact || '').trim();
+    if (channel === 'email' && !/^\S+@\S+\.\S+$/.test(contact)) fail(400, 'Email liên hệ không hợp lệ.');
+    if (channel === 'zalo' && (!/^[0-9+\s().-]{8,20}$/.test(contact) || contact.replace(/\D/g, '').length < 8)) fail(400, 'Số điện thoại liên hệ không hợp lệ.');
+    const schedule = validateOrderSchedule(b.d1, b.h1, b.d2, b.h2);
+    const id = 'F4T' + crypto.randomBytes(4).toString('hex').toUpperCase();
+    const status = price === null ? 'quote' : 'awaiting_payment';
+    const payload = { title, job: service, pkg: packageName, price, opts: optionKeys.map(key => ORDER_OPTION_LABELS[key]), desc: String(b.desc || '').slice(0, 5000), d1: schedule.start.date, h1: schedule.start.time, d2: schedule.due.date, h2: schedule.due.time, contact, contactChannel: channel };
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      // Serialize booking creation so two simultaneous requests cannot claim the same start slot.
+      await client.query('SELECT pg_advisory_xact_lock(134678916, 1)');
+      const activeOrders = await client.query("SELECT id,payload FROM orders WHERE status NOT IN ('cancelled','done')");
+      for (const active of activeOrders.rows) {
+        const previousPayload = typeof active.payload === 'string' ? JSON.parse(active.payload) : active.payload;
+        if (!previousPayload || !previousPayload.d1 || !previousPayload.h1 || !previousPayload.d2 || !previousPayload.h2) continue;
+        try {
+          const occupiedStart = parseVietnamSlot(previousPayload.d1, previousPayload.h1, 'Lịch hiện có');
+          const occupiedDue = parseVietnamSlot(previousPayload.d2, previousPayload.h2, 'Hạn giao hiện có');
+          if (occupiedStart.timestamp < schedule.due.timestamp && occupiedDue.timestamp > schedule.start.timestamp) {
+            fail(409, 'Khung giờ này bị trùng với một đơn đang hoạt động. Hãy chọn khoảng thời gian khác.');
+          }
+        } catch (error) { if (error.status === 409) throw error; }
+      }
+      const result = await client.query(`INSERT INTO orders(id,user_id,title,service,package_name,price,payload,status)
+        VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8) RETURNING *`, [id, user.id, title, service, packageName, price, JSON.stringify(payload), status]);
+      await client.query('INSERT INTO order_slot_reservations(order_id,slot_at) VALUES($1,$2)', [id, new Date(schedule.start.timestamp)]);
+      if (price !== null) await client.query(`INSERT INTO payments(order_id,amount,transfer_reference) VALUES($1,$2,$1)`, [id, price]);
+      const savedOrder = { ...result.rows[0], customer_email: user.email, customer_name: user.name };
+      await enqueueEmail(client, 'new-order:' + id, notifyAdminsNewOrder(savedOrder));
+      await enqueueAdminPush(client, 'new-order:' + id, { title: 'F4T Studio · Có đơn mới', body: 'Đơn ' + id + ' · ' + title, url: '/#profile?tab=admin', tag: 'order-' + id });
+      await client.query('COMMIT');
+      return json(res, 201, { order: orderPublic(savedOrder) });
+    } catch (error) {
+      try { await client.query('ROLLBACK'); } catch {}
+      if (error.code === '23505' && error.constraint === 'idx_order_slot_reservations_active_slot') fail(409, 'Khung giờ bắt đầu vừa được đặt. Hãy chọn ngày hoặc giờ khác.');
+      throw error;
+    } finally { client.release(); }
+  }
+  const cancelMatch = url.pathname.match(/^\/api\/orders\/([^/]+)\/cancel$/);
+  if (cancelMatch && req.method === 'POST') {
+    requireUser(user); const id = decodeURIComponent(cancelMatch[1]), client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await client.query(`UPDATE orders SET status='cancelled',cancelled_at=NOW(),updated_at=NOW()
+        WHERE id=$1 AND user_id=$2 AND status IN ('quote','awaiting_payment') RETURNING *`, [id, user.id]);
+      if (!result.rowCount) {
+        const found = await client.query('SELECT status FROM orders WHERE id=$1 AND user_id=$2', [id, user.id]);
+        await client.query('ROLLBACK');
+        if (!found.rowCount) fail(404, 'Không tìm thấy đơn này trong tài khoản của bạn.');
+        fail(409, 'Đơn này không thể tự hủy. Nếu bạn đã chuyển khoản hoặc studio đang xử lý, hãy liên hệ studio.');
+      }
+      await client.query("UPDATE payments SET status='cancelled' WHERE order_id=$1 AND status='pending'", [id]);
+      await client.query('UPDATE order_slot_reservations SET active=FALSE WHERE order_id=$1', [id]);
+      await client.query('COMMIT');
+      return json(res, 200, { order: orderPublic(result.rows[0]), message: 'Đơn đã được hủy.' });
+    } catch (error) { try { await client.query('ROLLBACK'); } catch {} throw error; } finally { client.release(); }
+  }
+  const paymentMatch = url.pathname.match(/^\/api\/orders\/([^/]+)\/payment-submitted$/);
+  if (paymentMatch && req.method === 'POST') {
+    requireUser(user); const id = decodeURIComponent(paymentMatch[1]);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await client.query(`UPDATE orders SET status='awaiting_review',payment_submitted_at=NOW(),updated_at=NOW()
+        WHERE id=$1 AND user_id=$2 AND status='awaiting_payment' RETURNING *`, [id, user.id]);
+      if (!result.rowCount) {
+        const found = await client.query('SELECT status FROM orders WHERE id=$1 AND user_id=$2', [id, user.id]);
+        await client.query('ROLLBACK');
+        if (!found.rowCount) fail(404, 'Đơn không tồn tại.'); fail(409, 'Đơn này không còn chờ thanh toán.');
+      }
+      await client.query(`UPDATE payments SET status='reported',reported_at=NOW() WHERE order_id=$1 AND status='pending'`, [id]);
+      await client.query('COMMIT'); return json(res, 200, { order: orderPublic(result.rows[0]) });
+    } catch (error) { try { await client.query('ROLLBACK'); } catch {} throw error; } finally { client.release(); }
+  }
+  if (url.pathname === '/api/admin/orders' && req.method === 'GET') {
+    requireAdmin(user); const status = url.searchParams.get('status') || '', q = (url.searchParams.get('q') || '').trim();
+    const result = await pool.query(`SELECT o.*,u.email AS customer_email,u.name AS customer_name FROM orders o JOIN users u ON u.id=o.user_id
+      WHERE ($1='' OR o.status=$1) AND ($2='' OR CONCAT_WS(' ',o.id,o.title,u.email,u.name,o.service) ILIKE $3)
+      ORDER BY o.created_at DESC`, [status, q, `%${q}%`]);
+    return json(res, 200, { orders: result.rows.map(orderPublic) });
+  }
+  if (url.pathname === '/api/admin/notifications/status' && req.method === 'GET') {
+    requireAdmin(user);
+    const result = await pool.query("SELECT (SELECT COUNT(*) FROM email_outbox WHERE status IN ('pending','processing')) AS email_pending, (SELECT COUNT(*) FROM email_outbox WHERE attempts>0 AND status='pending') AS email_retrying, (SELECT MIN(next_attempt_at) FROM email_outbox WHERE status='pending') AS email_next_retry, (SELECT MAX(updated_at) FROM email_outbox WHERE last_error<>'') AS email_last_failure, (SELECT COUNT(*) FROM push_subscriptions s JOIN users u ON u.id=s.user_id WHERE u.role='admin' AND lower(u.email)=ANY($1::text[])) AS admin_push_subscriptions, (SELECT COUNT(*) FROM push_outbox WHERE status IN ('pending','processing')) AS push_pending", [[...ADMIN_EMAILS]]);
+    return json(res, 200, { emailConfigured: Boolean(mailTransport), pushEnabled: PUSH_ENABLED, ...result.rows[0] });
+  }
+  if (url.pathname === '/api/admin/push-subscriptions' && req.method === 'POST') {
+    requireAdmin(user); if (!PUSH_ENABLED) fail(503, 'Thông báo đẩy chưa được cấu hình trên máy chủ.');
+    const b = await bodyJson(req), sub = b.subscription || {}, endpoint = String(sub.endpoint || ''), keys = sub.keys || {};
+    let endpointUrl; try { endpointUrl = new URL(endpoint); } catch { fail(400, 'Đăng ký trình duyệt không hợp lệ.'); }
+    if (endpointUrl.protocol !== 'https:' || endpoint.length > 3000 || String(keys.p256dh || '').length < 20 || String(keys.auth || '').length < 10) fail(400, 'Đăng ký trình duyệt không hợp lệ.');
+    await pool.query("INSERT INTO push_subscriptions(endpoint,user_id,p256dh,auth) VALUES($1,$2,$3,$4) ON CONFLICT(endpoint) DO UPDATE SET user_id=EXCLUDED.user_id,p256dh=EXCLUDED.p256dh,auth=EXCLUDED.auth,updated_at=NOW()", [endpoint,user.id,String(keys.p256dh),String(keys.auth)]);
+    return json(res, 201, { ok: true });
+  }
+  if (url.pathname === '/api/admin/push-subscriptions/remove' && req.method === 'POST') {
+    requireAdmin(user); const b = await bodyJson(req), endpoint = String(b.endpoint || '').slice(0,3000);
+    await pool.query('DELETE FROM push_subscriptions WHERE endpoint=$1 AND user_id=$2', [endpoint,user.id]);
+    return json(res, 200, { ok: true });
+  }
+  const transitionMatch = url.pathname.match(/^\/api\/admin\/orders\/([^/]+)\/transition$/);
+  if (transitionMatch && req.method === 'POST') {
+    requireAdmin(user); const b = await bodyJson(req), next = String(b.status || ''), id = decodeURIComponent(transitionMatch[1]);
+    const allowed = { ready: 'awaiting_review', accepted: 'ready', in_progress: 'accepted', done: 'in_progress' }; const expected = allowed[next];
+    if (!expected) fail(400, 'Trạng thái đơn không hợp lệ.');
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await client.query(`UPDATE orders SET status=$1,updated_at=NOW(),
+        paid_at=CASE WHEN $1='ready' THEN NOW() ELSE paid_at END,
+        accepted_at=CASE WHEN $1='accepted' THEN NOW() ELSE accepted_at END,
+        started_at=CASE WHEN $1='in_progress' THEN NOW() ELSE started_at END,
+        completed_at=CASE WHEN $1='done' THEN NOW() ELSE completed_at END
+        WHERE id=$2 AND status=$3 RETURNING *`, [next, id, expected]);
+      if (!result.rowCount) {
+        const found = await client.query('SELECT id FROM orders WHERE id=$1', [id]); await client.query('ROLLBACK');
+        if (!found.rowCount) fail(404, 'Đơn không tồn tại.'); fail(409, 'Trạng thái đơn vừa thay đổi. Tải lại bảng quản trị.');
+      }
+      const completedCustomer = next === 'done'
+        ? (await client.query('SELECT u.email,u.name FROM users u JOIN orders o ON o.user_id=u.id WHERE o.id=$1', [id])).rows[0]
+        : null;
+      if (next === 'ready') await client.query(`UPDATE payments SET status='verified',verified_at=NOW() WHERE order_id=$1`, [id]);
+      if (next === 'done') await client.query('UPDATE order_slot_reservations SET active=FALSE WHERE order_id=$1', [id]);
+      if (next === 'done' && completedCustomer) await enqueueEmail(client, 'completed-order:' + id, notifyCustomerOrderCompleted(completedCustomer.email, completedCustomer.name, result.rows[0]));
+      await client.query('COMMIT');
+      return json(res, 200, { order: orderPublic(result.rows[0]) });
+    } catch (error) { try { await client.query('ROLLBACK'); } catch {} throw error; } finally { client.release(); }
+  }
+  fail(404, 'Không tìm thấy API này.');
+}
+
+const files = { '/': ['index.html', 'text/html; charset=utf-8'], '/index.html': ['index.html', 'text/html; charset=utf-8'], '/script.js': ['script.js', 'text/javascript; charset=utf-8'], '/pricing-data.js': ['pricing-data.js', 'text/javascript; charset=utf-8'], '/chatbot.js': ['chatbot.js', 'text/javascript; charset=utf-8'], '/google-config.js': ['google-config.js', 'text/javascript; charset=utf-8'], '/service-worker.js': ['service-worker.js', 'text/javascript; charset=utf-8'], '/style.css': ['style.css', 'text/css; charset=utf-8'], '/assets/bank-qr.png': ['assets/bank-qr.png', 'image/png'] };
+function isAllowedOrigin(origin) {
+  if (!origin) return false;
+  if (WEB_ORIGINS.has(origin.replace(/\/+$/, ''))) return true;
+  if (PROD) return false;
+  try { const parsed = new URL(origin); return parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1'); } catch { return false; }
+}
+const server = http.createServer(async (req, res) => {
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin'); res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  if (PROD) res.setHeader('Strict-Transport-Security', 'max-age=31536000');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()'); const origin = req.headers.origin;
+  if (isAllowedOrigin(origin)) { res.setHeader('Access-Control-Allow-Origin', origin); res.setHeader('Access-Control-Allow-Credentials', 'true'); res.setHeader('Vary', 'Origin'); }
+  try {
+    const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    if (req.method === 'OPTIONS' && url.pathname.startsWith('/api/')) {
+      if (!isAllowedOrigin(origin)) { res.writeHead(403); return res.end(); }
+      res.writeHead(204, { 'Access-Control-Allow-Methods': 'GET,POST,PATCH,OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Max-Age': '600' }); return res.end();
+    }
+    if (url.pathname.startsWith('/api/')) return await api(req, res, url);
+    const file = files[url.pathname]; if (!file || (req.method !== 'GET' && req.method !== 'HEAD')) { res.writeHead(404); return res.end('Not found'); }
+    const contents = fs.readFileSync(path.join(ROOT, file[0]));
+    res.writeHead(200, { 'Content-Type': file[1], 'Content-Length': contents.length, 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff' }); return res.end(req.method === 'HEAD' ? undefined : contents);
+  } catch (error) {
+    if (res.headersSent) return res.destroy(); const status = error.status || 500; if (status >= 500) console.error(error);
+    return json(res, status, { error: status >= 500 ? 'Máy chủ gặp lỗi. Vui lòng thử lại.' : error.message });
+  }
+});
+
+let cleanupTimer, emailOutboxTimer, pushOutboxTimer;
+async function start() {
+  const schema = fs.readFileSync(path.join(ROOT, 'schema.sql'), 'utf8');
+  await pool.query(schema);
+  emailOutboxTimer = setInterval(runEmailWorker, 5000).unref();
+  pushOutboxTimer = setInterval(runPushWorker, 5000).unref();
+  void runEmailWorker(); void runPushWorker();
+  cleanupTimer = setInterval(() => {
+    pool.query('DELETE FROM sessions WHERE expires_at < $1', [Date.now()]).catch(error => console.error('Session cleanup failed:', error.message));
+    pool.query('DELETE FROM password_reset_tokens WHERE expires_at < $1', [Date.now()]).catch(error => console.error('Password reset token cleanup failed:', error.message));
+    pool.query('DELETE FROM email_verification_tokens WHERE expires_at < $1', [Date.now()]).catch(error => console.error('Email verification token cleanup failed:', error.message));
+    pool.query("DELETE FROM email_outbox WHERE status='sent' AND sent_at<NOW()-INTERVAL '90 days'").catch(error => console.error('Email outbox cleanup failed:', error.message));
+    pool.query("DELETE FROM push_outbox WHERE status='sent' AND sent_at<NOW()-INTERVAL '90 days'").catch(error => console.error('Push outbox cleanup failed:', error.message));
+  }, 60 * 60_000).unref();
+  server.on('error', error => {
+    if (error.code === 'EADDRINUSE') console.error(`Cổng ${PORT} đang được sử dụng. Dùng http://${HOST}:${PORT} nếu backend cũ đang chạy, hoặc dừng tiến trình cũ trước.`);
+    else console.error('Không thể khởi chạy backend:', error);
+    void pool.end(); process.exitCode = 1;
+  });
+  server.listen(PORT, HOST, () => console.log(`F4T Studio backend (PostgreSQL): http://${HOST}:${PORT}`));
+}
+async function shutdown() {
+  if (cleanupTimer) clearInterval(cleanupTimer);
+  if (emailOutboxTimer) clearInterval(emailOutboxTimer);
+  if (pushOutboxTimer) clearInterval(pushOutboxTimer);
+  server.close(async () => { await pool.end(); process.exit(0); });
+}
+process.on('SIGINT', shutdown); process.on('SIGTERM', shutdown);
+start().catch(async error => { console.error('Không kết nối hoặc khởi tạo được PostgreSQL:', error.message); await pool.end(); process.exitCode = 1; });
