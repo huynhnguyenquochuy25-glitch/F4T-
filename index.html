@@ -9,7 +9,7 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;600;700;800&display=swap"
         rel="stylesheet">
-    <link rel="stylesheet" href="style.css?v=notifications1">
+    <link rel="stylesheet" href="style.css?v=upload-design2">
 </head>
 
 <body>
@@ -190,10 +190,20 @@
                     </div>
                     <div class="fl w order-upload-field">
                         <label class="t" for="orderInputFiles">Tài liệu đính kèm (tùy chọn)</label>
-                        <div class="order-upload-box">
-                            <input type="file" id="orderInputFiles" multiple>
-                            <small class="order-upload-hint" id="orderUploadHint">Chọn nhiều file tài liệu, đề bài,
-                                slide mẫu… (tối đa 15 MB / file). File sẽ được tải lên ngay khi bạn bấm Đặt lịch.</small>
+                        <div class="order-upload-box" id="orderUploadBox">
+                            <input class="order-upload-input" type="file" id="orderInputFiles" multiple aria-describedby="orderUploadHint">
+                            <label class="order-upload-dropzone" for="orderInputFiles" id="orderUploadDropzone">
+                                <span class="order-upload-icon" aria-hidden="true">
+                                    <svg viewBox="0 0 24 24" fill="none"><path d="M12 15V3m0 0L7.5 7.5M12 3l4.5 4.5M5 14.5v3A2.5 2.5 0 0 0 7.5 20h9a2.5 2.5 0 0 0 2.5-2.5v-3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                                </span>
+                                <span class="order-upload-copy">
+                                    <strong>Kéo thả tài liệu vào đây</strong>
+                                    <span>hoặc <b>chọn tệp từ thiết bị</b></span>
+                                    <small class="order-upload-hint" id="orderUploadHint">Chọn nhiều file tài liệu, đề bài, slide mẫu… (tối đa 15 MB / file). File sẽ được tải lên ngay khi bạn bấm Đặt lịch.</small>
+                                </span>
+                                <span class="order-upload-browse">Chọn tệp</span>
+                            </label>
+                            <div class="order-upload-meta"><span>Đính kèm nhiều tệp cùng lúc</span><span id="orderUploadCount">Chưa có tệp nào</span></div>
                             <div class="order-selected-files" id="orderSelectedFiles"></div>
                         </div>
                     </div>
@@ -663,7 +673,7 @@
         onload="window.F4TInitGoogleButtons && window.F4TInitGoogleButtons()"></script>
     <script src="google-config.js?v=1"></script>
     <script src="pricing-data.js?v=server-pricing1"></script>
-    <script src="script.js?v=server-pricing1"></script>
+    <script src="script.js?v=upload-design2"></script>
     <script src="chatbot.js?v=studio-auth1"></script>
 </body>
 

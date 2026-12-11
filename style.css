@@ -3299,21 +3299,77 @@ body.profile-page .profile-edit-btn, body.profile-page .profile-save-btn { max-w
 
 /* Booking form attachment field */
 .order-upload-box {
-    display: grid; gap: 8px; padding: 14px; border: 1.5px dashed var(--ln);
-    border-radius: 12px; background: var(--bg);
+    position: relative; display: grid; gap: 10px; padding: 10px;
+    border: 1px solid color-mix(in srgb, var(--ln) 78%, var(--ac));
+    border-radius: 18px; overflow: hidden;
+    background: linear-gradient(135deg, color-mix(in srgb, var(--sf) 90%, var(--ac) 10%), var(--sf) 62%);
+    transition: border-color .24s ease, box-shadow .24s ease, background .24s ease;
 }
-.order-upload-box input[type="file"] { font: inherit; font-size: 13px; color: var(--ink); max-width: 100%; }
-.order-upload-hint { color: var(--mu); font-size: 12px; line-height: 1.45; }
+.order-upload-box::before {
+    content: ""; position: absolute; inset: 0; pointer-events: none; opacity: .32;
+    background: radial-gradient(ellipse at 8% 0%, color-mix(in srgb, var(--ac) 20%, transparent), transparent 55%);
+}
+.order-upload-box:hover { border-color: color-mix(in srgb, var(--ac) 68%, var(--ln)); box-shadow: 0 12px 32px color-mix(in srgb, var(--ac) 10%, transparent); }
+.order-upload-box.is-dragging {
+    border-color: var(--ac); border-style: solid; background: color-mix(in srgb, var(--sf) 82%, var(--ac) 18%);
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--ac) 15%, transparent), 0 16px 36px color-mix(in srgb, var(--ac) 17%, transparent);
+    transform: translateY(-2px);
+}
+.order-upload-input { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; clip-path: inset(50%); border: 0; }
+.order-upload-dropzone {
+    position: relative; min-height: 112px; display: flex; align-items: center; gap: 16px; padding: 18px;
+    border: 1px dashed color-mix(in srgb, var(--ln) 78%, var(--ac)); border-radius: 13px; cursor: pointer;
+    transition: border-color .22s ease, background .22s ease, transform .22s ease;
+}
+.order-upload-dropzone:hover { border-color: var(--ac); background: color-mix(in srgb, var(--ac) 5%, transparent); }
+.order-upload-input:focus-visible + .order-upload-dropzone { outline: 3px solid color-mix(in srgb, var(--ac) 55%, transparent); outline-offset: 3px; }
+.order-upload-icon {
+    flex: 0 0 52px; width: 52px; height: 52px; display: grid; place-items: center;
+    color: var(--ac); border: 1px solid color-mix(in srgb, var(--ac) 26%, var(--ln));
+    border-radius: 16px; background: color-mix(in srgb, var(--ac) 12%, var(--sf));
+    box-shadow: inset 0 1px 0 color-mix(in srgb, white 10%, transparent); transition: transform .25s ease, box-shadow .25s ease;
+}
+.order-upload-icon svg { width: 25px; height: 25px; animation: order-upload-float 2.8s ease-in-out infinite; }
+.order-upload-dropzone:hover .order-upload-icon { transform: rotate(-5deg) scale(1.06); box-shadow: 0 8px 20px color-mix(in srgb, var(--ac) 18%, transparent); }
+.order-upload-copy { min-width: 0; display: grid; gap: 5px; color: var(--mu); font-size: 13px; }
+.order-upload-copy strong { color: var(--ink); font-size: 15px; font-weight: 750; }
+.order-upload-copy b { color: var(--ac); font-weight: 750; }
+.order-upload-browse {
+    margin-left: auto; flex: 0 0 auto; padding: 9px 14px; border: 1px solid color-mix(in srgb, var(--ac) 44%, var(--ln));
+    border-radius: 10px; background: color-mix(in srgb, var(--ac) 13%, var(--sf)); color: var(--ac);
+    font-size: 12px; font-weight: 750; transition: color .2s ease, background .2s ease, transform .2s ease;
+}
+.order-upload-dropzone:hover .order-upload-browse { color: var(--bg); background: var(--ac); transform: translateY(-1px); }
+.order-upload-hint { color: var(--mu); font-size: 11px; line-height: 1.5; font-weight: 400; }
+.order-upload-meta { position: relative; display: flex; justify-content: space-between; gap: 10px; padding: 0 5px; color: var(--mu); font-size: 11px; }
+.order-upload-meta span:last-child { color: var(--ac); font-weight: 700; }
 .order-selected-files { display: flex; flex-wrap: wrap; gap: 8px; }
 .order-selected-files:empty { display: none; }
 .order-selected-file {
-    display: inline-flex; align-items: center; gap: 8px; padding: 5px 10px;
-    border-radius: 999px; border: 1px solid var(--ln); background: var(--sf); font-size: 12px;
+    display: inline-flex; align-items: center; gap: 8px; max-width: 100%; padding: 7px 9px 7px 11px;
+    border-radius: 11px; border: 1px solid var(--ln); background: var(--bg); color: var(--ink); font-size: 12px;
+    animation: order-file-in .22s ease both;
 }
+.order-selected-file span { min-width: 0; overflow-wrap: anywhere; }
 .order-selected-file button {
-    border: 0; background: none; color: var(--mu); cursor: pointer; font-weight: 800; padding: 0 2px; font-size: 14px; line-height: 1;
+    width: 22px; height: 22px; display: grid; place-items: center; flex: 0 0 auto;
+    border: 0; border-radius: 7px; background: color-mix(in srgb, var(--ln) 45%, transparent); color: var(--mu);
+    cursor: pointer; font-weight: 800; padding: 0; font-size: 15px; line-height: 1; transition: color .18s ease, background .18s ease;
 }
-.order-selected-file button:hover { color: var(--er); }
+.order-selected-file button:hover { color: var(--er); background: color-mix(in srgb, var(--er) 13%, transparent); }
+@keyframes order-upload-float { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-3px); } }
+@keyframes order-file-in { from { opacity: 0; transform: translateY(5px) scale(.98); } to { opacity: 1; transform: translateY(0) scale(1); } }
+@media (max-width: 520px) {
+    .order-upload-dropzone { min-height: 100px; gap: 12px; padding: 14px; flex-wrap: wrap; }
+    .order-upload-icon { flex-basis: 44px; width: 44px; height: 44px; border-radius: 13px; }
+    .order-upload-copy { flex: 1 1 calc(100% - 60px); }
+    .order-upload-copy strong { font-size: 14px; }
+    .order-upload-browse { margin: 0 0 0 56px; }
+}
+@media (prefers-reduced-motion: reduce) {
+    .order-upload-box, .order-upload-dropzone, .order-upload-icon, .order-upload-browse, .order-selected-file, .order-selected-file button { transition: none; animation: none; }
+    .order-upload-box.is-dragging { transform: none; }
+}
 
 /* Payment reference copy & VietQR info */
 .payment-copy-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }

@@ -63,6 +63,9 @@ $('d1').addEventListener('change', function () { $('d2').min = $('d1').value || 
 var pendingOrderFiles = [];
 var orderInputFilesEl = $('orderInputFiles');
 var orderSelectedFilesEl = $('orderSelectedFiles');
+var orderUploadBoxEl = $('orderUploadBox');
+var orderUploadDropzoneEl = $('orderUploadDropzone');
+var orderUploadCountEl = $('orderUploadCount');
 function renderPendingOrderFiles() {
     if (!orderSelectedFilesEl) return;
     orderSelectedFilesEl.innerHTML = '';
@@ -83,21 +86,44 @@ function renderPendingOrderFiles() {
         chip.appendChild(rmBtn);
         orderSelectedFilesEl.appendChild(chip);
     });
+    if (orderUploadCountEl) orderUploadCountEl.textContent = pendingOrderFiles.length
+        ? pendingOrderFiles.length + ' tệp đã chọn'
+        : 'Chưa có tệp nào';
+}
+function addPendingOrderFiles(files) {
+    var maxMb = Number(window.F4T_MAX_FILE_SIZE_MB || 50);
+    var maxBytes = maxMb * 1024 * 1024;
+    var rejected = [];
+    Array.prototype.forEach.call(files || [], function (file) {
+        if (file.size <= 0 || file.size > maxBytes) { rejected.push(file.name); return; }
+        var dup = pendingOrderFiles.some(function (f) { return f.name === file.name && f.size === file.size && f.lastModified === file.lastModified; });
+        if (!dup) pendingOrderFiles.push(file);
+    });
+    if (rejected.length) $('er').textContent = 'File vượt quá ' + maxMb + ' MB hoặc rỗng: ' + rejected.join(', ');
+    else $('er').textContent = '';
+    renderPendingOrderFiles();
 }
 if (orderInputFilesEl) {
     orderInputFilesEl.addEventListener('change', function () {
-        var maxMb = Number(window.F4T_MAX_FILE_SIZE_MB || 50);
-        var maxBytes = maxMb * 1024 * 1024;
-        var rejected = [];
-        Array.prototype.forEach.call(orderInputFilesEl.files || [], function (file) {
-            if (file.size <= 0 || file.size > maxBytes) { rejected.push(file.name); return; }
-            var dup = pendingOrderFiles.some(function (f) { return f.name === file.name && f.size === file.size && f.lastModified === file.lastModified; });
-            if (!dup) pendingOrderFiles.push(file);
-        });
+        addPendingOrderFiles(orderInputFilesEl.files || []);
         orderInputFilesEl.value = '';
-        if (rejected.length) $('er').textContent = 'File vượt quá ' + maxMb + ' MB hoặc rỗng: ' + rejected.join(', ');
-        else $('er').textContent = '';
-        renderPendingOrderFiles();
+    });
+}
+if (orderUploadBoxEl && orderUploadDropzoneEl) {
+    var orderDragDepth = 0;
+    orderUploadBoxEl.addEventListener('dragenter', function (event) {
+        event.preventDefault(); orderDragDepth++;
+        orderUploadBoxEl.classList.add('is-dragging');
+    });
+    orderUploadBoxEl.addEventListener('dragover', function (event) { event.preventDefault(); });
+    orderUploadBoxEl.addEventListener('dragleave', function (event) {
+        event.preventDefault(); orderDragDepth = Math.max(0, orderDragDepth - 1);
+        if (!orderDragDepth) orderUploadBoxEl.classList.remove('is-dragging');
+    });
+    orderUploadBoxEl.addEventListener('drop', function (event) {
+        event.preventDefault(); orderDragDepth = 0;
+        orderUploadBoxEl.classList.remove('is-dragging');
+        addPendingOrderFiles(event.dataTransfer && event.dataTransfer.files);
     });
 }
 async function uploadOrderFileDirect(orderId, file, kind) {
