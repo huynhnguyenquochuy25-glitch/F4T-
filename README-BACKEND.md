@@ -1,5 +1,25 @@
 # F4T Studio backend
 
+## Order operations and release notes
+
+The order lifecycle uses `quote → awaiting_payment → awaiting_review → ready → accepted → in_progress → done`. Fixed price orders start at `awaiting_payment`. A verified webhook can move `awaiting_payment` or `awaiting_review` to `ready`. Eligible orders can move to `cancelled`. Admins confirm manual payments only after checking the bank account.
+
+New lifecycle changes are recorded in `order_status_history` in the same transaction. Existing orders have no historical entries unless they change after the update. Admins can view the history from each order card.
+
+The browser sends an `Idempotency-Key` when creating an order. Repeating the same request with the same key returns the original order. Reusing the key with different content returns HTTP 409. Keys are scoped to the authenticated user.
+
+`GET /api/admin/orders` accepts `status`, `q`, `due` (YYYY-MM-DD), `page` and `pageSize`. The response includes `total`, `pageCount` and `statusCounts`. Admins can inspect `/api/admin/diagnostics` and retry pending failed notifications through `POST /api/admin/notifications/retry`.
+
+### Release procedure
+
+1. Back up PostgreSQL and verify the backup using the existing backup guide.
+2. Deploy the reviewed application revision to the intended Render service. Startup applies the additive schema, including `order_status_history` and `order_request_keys`. Ensure the database role can create tables and indexes.
+3. Check `/api/health`, sign in with an authorized studio account, and inspect diagnostics. Verify an order, an overlapping booking rejection, and the order timeline using a designated test account.
+4. Verify SePay/Casso delivery using the provider's supported test facility and check the order history. Configure `PAYMENT_WEBHOOK_SECRET` in the hosting dashboard. Keep credentials out of source control.
+5. If the application needs rollback, restore the previous application revision. The new tables can remain in place. Review any orders created during the release before taking database recovery actions.
+
+The public health endpoint checks database connectivity. Admin diagnostics report configuration and pending work. Provider delivery and browser notifications require their external services to be configured.
+
 The app uses one Node.js server and PostgreSQL. `schema.sql` creates or adds the tables and columns on startup. Install PostgreSQL 16 or newer locally, or use a managed PostgreSQL provider.
 
 ## Setup

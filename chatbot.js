@@ -64,12 +64,12 @@
         }
         if (/dat lich|dat don|bat dau|quy trinh/.test(q)) return 'Chọn dịch vụ và gói, điền mô tả, thời gian cùng cách liên hệ rồi bấm Đặt lịch. Bạn có thể xem đơn trong Hồ sơ → Lịch sử.';
         if (/thanh toan|chuyen khoan|qr|tra tien/.test(q)) return 'Sau khi tạo đơn, mở Hồ sơ → Thanh toán để xem QR và nội dung chuyển khoản. Sau khi chuyển tiền, bấm “Tôi đã chuyển khoản” để gửi admin xác nhận.';
-        if (/xac nhan|bao lau|thoi gian phan hoi/.test(q)) return 'Đơn sẽ hiện trạng thái chờ xác nhận. F4T Studio dự kiến liên hệ theo thông tin bạn để lại trong vòng 2 giờ làm việc.';
+        if (/xac nhan|bao lau|thoi gian phan hoi/.test(q)) return 'F4T Studio sẽ phản hồi theo thông tin bạn để lại trong vòng 2 giờ.';
         if (/doi han|doi goi|chinh sua|sua them|so lan sua/.test(q)) return 'Số lần chỉnh sửa có ghi trong từng gói. Bạn cũng có thể chọn thêm 2 lần sửa. Hãy liên hệ studio trước khi bắt đầu nếu cần đổi hạn hoặc gói.';
         if (/lam gap|gap|rush|phu thu/.test(q)) return 'Chọn “Làm gấp” khi đặt lịch để được tính phụ thu 30%. Dịch vụ làm gấp còn tuỳ lịch trống của studio.';
         if (/file nguon|dinh dang|nhan san pham|ban giao/.test(q)) return 'Bạn có thể chọn “Giao file nguồn” trong phần tuỳ chọn. Định dạng bàn giao sẽ theo yêu cầu đã trao đổi với studio.';
         if (/lien he|ho tro|zalo|email/.test(q)) return 'Bạn để lại email hoặc Zalo trong mục Hỗ trợ và liên hệ ở biểu mẫu đặt lịch để studio phản hồi.';
-        if (/xin chao|chao ban|hello|^hi\b/.test(q)) return 'Chào bạn! Bạn có thể hỏi về giá, đặt lịch, thanh toán QR, thời gian xử lý, làm gấp hoặc chỉnh sửa.';
+        if (/xin chao|chao ban|hello|^hi\b/.test(q)) return 'Bạn có thể hỏi về giá, đặt lịch, thanh toán QR, thời gian xử lý, làm gấp hoặc chỉnh sửa.';
         return 'Mình chưa tìm được câu trả lời. Bạn thử hỏi về giá, đặt lịch, thanh toán, xác nhận đơn, làm gấp hoặc chỉnh sửa nhé. Câu hỏi riêng có thể gửi qua mục Hỗ trợ và liên hệ.';
     }
     function ask(text) {

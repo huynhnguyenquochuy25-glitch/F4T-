@@ -107,6 +107,8 @@ function makeInMemoryDb() {
     ],
     payments: [{ order_id: 'F4TA1B2C3D4', amount: 100000, method: 'vietqr_transfer', status: 'pending', transfer_reference: 'F4TA1B2C3D4', verified_at: null }],
     webhookEvents: [],
+    orderHistory: [],
+    orderKeys: new Map(),
     notifications: [],
     messages: [],
     files: [],
@@ -130,6 +132,42 @@ function makeInMemoryDb() {
   async function query(sql, params = []) {
     const s = sql.replace(/\s+/g, ' ').trim();
     if (s === 'BEGIN' || s === 'COMMIT' || s === 'ROLLBACK') return { rows: [], rowCount: 0 };
+    if (s.startsWith('INSERT INTO order_status_history')) {
+      const [orderId, fromStatus, toStatus, actorUserId, actorRole, note] = params;
+      const row = { id: state.orderHistory.length + 1, order_id: orderId, from_status: fromStatus, to_status: toStatus, actor_user_id: actorUserId, actor_role: actorRole, note };
+      state.orderHistory.push(row);
+      return { rows: [row], rowCount: 1 };
+    }
+    if (s.startsWith('SELECT pg_advisory_xact_lock')) return { rows: [], rowCount: 1 };
+    if (s.startsWith('SELECT order_id,request_hash FROM order_request_keys')) {
+      const row = state.orderKeys.get(`${params[0]}:${params[1]}`);
+      return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
+    }
+    if (s.startsWith('INSERT INTO order_request_keys')) {
+      const [userId, key, requestHash, orderId] = params;
+      state.orderKeys.set(`${userId}:${key}`, { order_id: orderId, request_hash: requestHash });
+      return { rows: [], rowCount: 1 };
+    }
+    if (s.startsWith("SELECT id,payload FROM orders WHERE status NOT IN")) {
+      return { rows: state.orders.filter(o => o.status !== 'cancelled' && o.status !== 'done').map(o => ({ id: o.id, payload: o.payload })), rowCount: state.orders.length };
+    }
+    if (s.startsWith('INSERT INTO orders(id,user_id,title,service,package_name,price,payload,status)')) {
+      const [id, userId, title, service, packageName, price, payload, status] = params;
+      const order = { id, user_id: userId, title, service, package_name: packageName, price, payload: JSON.parse(payload), status, created_at: new Date().toISOString(), updated_at: new Date().toISOString() };
+      state.orders.push(order);
+      return { rows: [order], rowCount: 1 };
+    }
+    if (s.startsWith('INSERT INTO order_slot_reservations')) return { rows: [], rowCount: 1 };
+    if (s.startsWith('INSERT INTO payments(order_id,amount,transfer_reference)')) {
+      const [orderId, amount] = params;
+      state.payments.push({ order_id: orderId, amount, status: 'pending', method: 'vietqr_transfer', transfer_reference: orderId });
+      return { rows: [], rowCount: 1 };
+    }
+    if (s.startsWith('SELECT o.*,u.email AS customer_email,u.name AS customer_name,p.method AS payment_method FROM orders o')) {
+      const order = state.orders.find(o => o.id === params[0]);
+      const u = order && state.users.find(x => x.id === order.user_id);
+      return { rows: order && u ? [{ ...order, customer_email: u.email, customer_name: u.name }] : [], rowCount: order && u ? 1 : 0 };
+    }
     if (s.includes('FROM sessions s JOIN users u')) {
       const [tokenHash, now] = params;
       const sess = state.sessions.get(tokenHash);
@@ -153,6 +191,21 @@ function makeInMemoryDb() {
       const u = state.users.find(x => x.id === order.user_id);
       return { rows: [{ ...order, customer_email: u.email, customer_name: u.name }], rowCount: 1 };
     }
+    if (s.startsWith('SELECT COUNT(*)::int AS total FROM orders o JOIN users u')) {
+      const [status, q] = params;
+      const rows = state.orders.filter(o => (!status || o.status === status) && (!q || [o.id, o.title, o.service].join(' ').toLowerCase().includes(q.toLowerCase())));
+      return { rows: [{ total: rows.length }], rowCount: 1 };
+    }
+    if (s.startsWith("SELECT COUNT(*) FILTER (WHERE o.status='quote')")) {
+      const counts = {};
+      state.orders.forEach(o => { counts[o.status] = (counts[o.status] || 0) + 1; });
+      return { rows: [counts], rowCount: 1 };
+    }
+    if (s.startsWith('SELECT o.*, u.email AS customer_email, u.name AS customer_name, p.method AS payment_method FROM orders o')) {
+      const [status, q, , limit, offset] = params;
+      const rows = state.orders.filter(o => (!status || o.status === status) && (!q || [o.id, o.title, o.service].join(' ').toLowerCase().includes(q.toLowerCase()))).slice().reverse().slice(offset, offset + limit);
+      return { rows: rows.map(o => { const u = state.users.find(x => x.id === o.user_id); return { ...o, customer_email: u.email, customer_name: u.name }; }), rowCount: rows.length };
+    }
     if (s.startsWith('UPDATE payment_webhook_events SET order_id=$2')) {
       const ev = state.webhookEvents.find(e => e.id === params[0]);
       if (ev) ev.order_id = params[1];
@@ -171,7 +224,7 @@ function makeInMemoryDb() {
     if (s.startsWith('INSERT INTO payments(order_id,amount,method,status,transfer_reference,verified_at)')) {
       const [orderId, amount, ref] = params;
       let p = state.payments.find(x => x.order_id === orderId);
-      if (p) { p.status = 'verified'; p.method = 'vietqr_auto'; p.transfer_reference = ref; p.verified_at = new Date().toISOString(); }
+      if (p) { p.amount = amount; p.status = 'verified'; p.method = 'vietqr_auto'; p.transfer_reference = ref; p.verified_at = new Date().toISOString(); }
       else state.payments.push({ order_id: orderId, amount, method: 'vietqr_auto', status: 'verified', transfer_reference: ref, verified_at: new Date().toISOString() });
       return { rows: [], rowCount: 1 };
     }
@@ -287,12 +340,62 @@ test('required frontend and schema artifacts exist and key hooks match', () => {
   assert.ok(schema.includes('CREATE TABLE IF NOT EXISTS order_files'));
   assert.ok(schema.includes('CREATE TABLE IF NOT EXISTS user_notifications'));
   assert.ok(schema.includes('CREATE TABLE IF NOT EXISTS payment_webhook_events'));
+  assert.ok(schema.includes('CREATE TABLE IF NOT EXISTS order_status_history'));
 });
 
 test('extractOrderCodeFromPayment parses F4T codes robustly', () => {
   assert.equal(app.extractOrderCodeFromPayment('CK F4Ta1b2c3d4 thanh toan'), 'F4TA1B2C3D4');
   assert.equal(app.extractOrderCodeFromPayment('MBVCB.12345.F4T00112233.FT'), 'F4T00112233');
   assert.equal(app.extractOrderCodeFromPayment('khong co ma don'), null);
+});
+
+test('admin order list is filtered and paginated on the server', async () => {
+  const db = makeInMemoryDb();
+  const cookieAdmin = db.makeSessionCookie(9, 'Google');
+  try {
+    const req = makeReq({ method: 'GET', url: '/api/admin/orders?status=quote&page=1&pageSize=5', headers: { cookie: cookieAdmin } });
+    const res = makeRes();
+    await app.api(req, res, new URL('http://localhost/api/admin/orders?status=quote&page=1&pageSize=5'));
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.json().total, 1);
+    assert.equal(res.json().orders.length, 1);
+    assert.equal(res.json().orders[0].status, 'quote');
+  } finally {
+    db.restore();
+  }
+});
+
+test('order creation retries with the same idempotency key return the original order', async () => {
+  const db = makeInMemoryDb();
+  const cookie = db.makeSessionCookie(1, 'Email');
+  const future = new Date(Date.now() + 5 * 86400000);
+  while (future.getUTCDay() === 0) future.setUTCDate(future.getUTCDate() + 1);
+  const due = new Date(future); due.setUTCDate(due.getUTCDate() + 1);
+  while (due.getUTCDay() === 0) due.setUTCDate(due.getUTCDate() + 1);
+  const ymd = d => d.toISOString().slice(0, 10);
+  const body = { title: 'Bài trình bày mới', job: 'Thiết kế PowerPoint', pkg: 'Cơ bản', price: 50000, opts: [], desc: '', d1: ymd(future), h1: '09:00', d2: ymd(due), h2: '17:00', contact: 'customer-a@example.com', contactChannel: 'email' };
+  const key = 'same-request-key-1234567890';
+  try {
+    const firstReq = makeReq({ method: 'POST', url: '/api/orders', headers: { cookie, 'idempotency-key': key }, body });
+    const firstRes = makeRes();
+    await app.api(firstReq, firstRes, new URL('http://localhost/api/orders'));
+    assert.equal(firstRes.statusCode, 201);
+    const firstId = firstRes.json().order.id;
+
+    const retryReq = makeReq({ method: 'POST', url: '/api/orders', headers: { cookie, 'idempotency-key': key }, body });
+    const retryRes = makeRes();
+    await app.api(retryReq, retryRes, new URL('http://localhost/api/orders'));
+    assert.equal(retryRes.statusCode, 200);
+    assert.equal(retryRes.json().idempotentReplay, true);
+    assert.equal(retryRes.json().order.id, firstId);
+    assert.equal(db.state.orders.filter(o => o.id === firstId).length, 1);
+    const changedReq = makeReq({ method: 'POST', url: '/api/orders', headers: { cookie, 'idempotency-key': key }, body: { ...body, title: 'Nội dung khác' } });
+    await assert.rejects(() => app.api(changedReq, makeRes(), new URL('http://localhost/api/orders')), { status: 409 });
+    const overlapReq = makeReq({ method: 'POST', url: '/api/orders', headers: { cookie, 'idempotency-key': 'different-request-key-12345' }, body });
+    await assert.rejects(() => app.api(overlapReq, makeRes(), new URL('http://localhost/api/orders')), { status: 409 });
+  } finally {
+    db.restore();
+  }
 });
 
 test('rateLimit distinguishes client IPs via X-Forwarded-For when TRUST_PROXY is true', () => {
@@ -334,6 +437,8 @@ test('payment webhook rejects invalid secret, approves valid full payment idempo
       assert.equal(db.state.orders[0].status, 'ready');
       assert.equal(db.state.payments[0].status, 'verified');
       assert.equal(db.state.payments[0].method, 'vietqr_auto');
+      assert.equal(db.state.orderHistory.at(-1).from_status, 'awaiting_payment');
+      assert.equal(db.state.orderHistory.at(-1).to_status, 'ready');
       assert.equal(db.state.notifications.length, 1);
       assert.equal(db.state.notifications[0].user_id, 1);
     }
@@ -347,6 +452,25 @@ test('payment webhook rejects invalid secret, approves valid full payment idempo
       assert.equal(res.json().duplicate, true);
       assert.equal(db.state.notifications.length, 1);
     }
+  } finally {
+    db.restore();
+  }
+});
+
+test('payment webhook rejects fractional amounts and records the full received amount', async () => {
+  const db = makeInMemoryDb();
+  try {
+    const fractionalReq = makeReq({ method: 'POST', url: '/api/webhooks/payment', headers: { authorization: 'Apikey test-sepay-secret-key' }, body: { id: 'tx-fractional', transferType: 'in', transferAmount: 100000.5, content: 'F4TA1B2C3D4' } });
+    const fractionalRes = makeRes();
+    await app.api(fractionalReq, fractionalRes, new URL('http://localhost/api/webhooks/payment'));
+    assert.equal(fractionalRes.json().results[0].reason, 'non_positive_amount');
+    assert.equal(db.state.orders[0].status, 'awaiting_payment');
+
+    const overpaidReq = makeReq({ method: 'POST', url: '/api/webhooks/payment', headers: { authorization: 'Apikey test-sepay-secret-key' }, body: { id: 'tx-overpaid', transferType: 'in', transferAmount: 125000, content: 'F4TA1B2C3D4' } });
+    const overpaidRes = makeRes();
+    await app.api(overpaidReq, overpaidRes, new URL('http://localhost/api/webhooks/payment'));
+    assert.equal(overpaidRes.json().approved, true);
+    assert.equal(db.state.payments[0].amount, 125000);
   } finally {
     db.restore();
   }

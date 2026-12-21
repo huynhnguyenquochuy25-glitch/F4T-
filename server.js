@@ -169,11 +169,11 @@ function vietnamTodayOrdinal() {
   const fields = Object.fromEntries(parts.map(part => [part.type, part.value]));
   return Math.floor(Date.UTC(Number(fields.year), Number(fields.month) - 1, Number(fields.day)) / DAY_MS);
 }
-function validateOrderSchedule(d1, h1, d2, h2) {
+function validateOrderSchedule(d1, h1, d2, h2, allowPast = false) {
   const start = parseVietnamSlot(d1, h1, 'Thời gian bắt đầu'), due = parseVietnamSlot(d2, h2, 'Hạn giao');
-  if (start.timestamp <= Date.now()) fail(400, 'Thời gian bắt đầu đã qua. Hãy chọn giờ khác.');
+  if (!allowPast && start.timestamp <= Date.now()) fail(400, 'Thời gian bắt đầu đã qua. Hãy chọn giờ khác.');
   if (due.timestamp <= start.timestamp) fail(400, 'Hạn giao phải sau thời điểm bắt đầu.');
-  if (start.dayOrdinal > vietnamTodayOrdinal() + 59) fail(400, 'Ngày bắt đầu chỉ được chọn trong vòng 60 ngày tới.');
+  if (!allowPast && start.dayOrdinal > vietnamTodayOrdinal() + 59) fail(400, 'Ngày bắt đầu chỉ được chọn trong vòng 60 ngày tới.');
   if (due.dayOrdinal - start.dayOrdinal > 59) fail(400, 'Hạn giao chỉ được chọn tối đa 59 ngày sau ngày bắt đầu.');
   return { start, due };
 }
@@ -417,6 +417,13 @@ async function requireOrderAccess(db, orderId, user) {
 async function createUserNotification(db, userId, orderId, title, body) {
   await db.query('INSERT INTO user_notifications(user_id,order_id,title,body) VALUES($1,$2,$3,$4)', [userId, orderId || null, String(title || '').slice(0, 180), String(body || '').slice(0, 800)]);
 }
+async function recordOrderStatusChange(db, orderId, fromStatus, toStatus, actorUserId, actorRole, note = '') {
+  await db.query(
+    `INSERT INTO order_status_history(order_id,from_status,to_status,actor_user_id,actor_role,note)
+     VALUES($1,$2,$3,$4,$5,$6)`,
+    [orderId, fromStatus || null, toStatus, actorUserId || null, actorRole, String(note || '').slice(0, 500)]
+  );
+}
 function orderPublic(row) {
   if (!row) return null;
   const payload = typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload;
@@ -520,8 +527,8 @@ async function processWebhookTransaction(tx, defaultProvider) {
   if (tx.transferType != null && String(tx.transferType).toLowerCase() !== 'in') {
     return { externalId, ignored: true, reason: 'outgoing' };
   }
-  const amount = Math.round(Number(tx.transferAmount ?? tx.amount ?? 0));
-  if (!Number.isFinite(amount) || amount <= 0) {
+  const amount = Number(tx.transferAmount ?? tx.amount ?? 0);
+  if (!Number.isSafeInteger(amount) || amount <= 0) {
     return { externalId, ignored: true, reason: 'non_positive_amount' };
   }
   const content = String(tx.content || tx.description || tx.code || '').trim().slice(0, 1000);
@@ -554,11 +561,12 @@ async function processWebhookTransaction(tx, defaultProvider) {
         await client.query('UPDATE payment_webhook_events SET order_id=$2 WHERE id=$1', [eventId, order.id]);
         if (['awaiting_payment', 'awaiting_review'].includes(order.status) && order.price != null && amount >= Number(order.price)) {
           await client.query(`UPDATE orders SET status='ready',paid_at=NOW(),updated_at=NOW() WHERE id=$1`, [order.id]);
+          await recordOrderStatusChange(client, order.id, order.status, 'ready', null, 'system', `Webhook ${provider} xác nhận giao dịch ${externalId}.`);
           await client.query(
             `INSERT INTO payments(order_id,amount,method,status,transfer_reference,verified_at)
              VALUES($1,$2,'vietqr_auto','verified',$3,NOW())
-             ON CONFLICT(order_id) DO UPDATE SET status='verified',method='vietqr_auto',transfer_reference=EXCLUDED.transfer_reference,verified_at=NOW()`,
-            [order.id, Number(order.price), externalId]
+             ON CONFLICT(order_id) DO UPDATE SET amount=EXCLUDED.amount,status='verified',method='vietqr_auto',transfer_reference=EXCLUDED.transfer_reference,verified_at=NOW()`,
+            [order.id, amount, externalId]
           );
           await client.query('UPDATE payment_webhook_events SET processed=TRUE WHERE id=$1', [eventId]);
           await createUserNotification(
@@ -806,13 +814,32 @@ async function api(req, res, url) {
     const contact = String(b.contact || '').trim();
     if (channel === 'email' && !/^\S+@\S+\.\S+$/.test(contact)) fail(400, 'Email liên hệ không hợp lệ.');
     if (channel === 'zalo' && (!/^[0-9+\s().-]{8,20}$/.test(contact) || contact.replace(/\D/g, '').length < 8)) fail(400, 'Số điện thoại liên hệ không hợp lệ.');
-    const schedule = validateOrderSchedule(b.d1, b.h1, b.d2, b.h2);
+    const schedule = validateOrderSchedule(b.d1, b.h1, b.d2, b.h2, Boolean(req.headers['idempotency-key']));
+    const idempotencyKey = String(req.headers['idempotency-key'] || '').trim();
+    if (idempotencyKey && !/^[A-Za-z0-9_-]{16,128}$/.test(idempotencyKey)) fail(400, 'Khóa yêu cầu không hợp lệ.');
     const id = 'F4T' + crypto.randomBytes(4).toString('hex').toUpperCase();
     const status = price === null ? 'quote' : 'awaiting_payment';
     const payload = { title, job: service, pkg: packageName, price, opts: optionKeys.map(key => ORDER_OPTION_LABELS[key]), desc: String(b.desc || '').slice(0, 5000), d1: schedule.start.date, h1: schedule.start.time, d2: schedule.due.date, h2: schedule.due.time, contact, contactChannel: channel };
+    const requestHash = crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
+      if (idempotencyKey) {
+        await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`order:${user.id}:${idempotencyKey}`]);
+        const previous = await client.query('SELECT order_id,request_hash FROM order_request_keys WHERE user_id=$1 AND idempotency_key=$2', [user.id, idempotencyKey]);
+        if (previous.rowCount) {
+          if (previous.rows[0].request_hash !== requestHash) fail(409, 'Khóa yêu cầu này đã được dùng cho nội dung đơn khác. Hãy tải lại biểu mẫu.');
+          const existingOrder = await client.query(
+            `SELECT o.*,u.email AS customer_email,u.name AS customer_name,p.method AS payment_method
+             FROM orders o JOIN users u ON u.id=o.user_id LEFT JOIN payments p ON p.order_id=o.id WHERE o.id=$1`,
+            [previous.rows[0].order_id]
+          );
+          if (!existingOrder.rowCount) fail(409, 'Không tìm thấy đơn đã tạo cho lần gửi trước.');
+          await client.query('COMMIT');
+          return json(res, 200, { order: orderPublic(existingOrder.rows[0]), idempotentReplay: true });
+        }
+        validateOrderSchedule(b.d1, b.h1, b.d2, b.h2);
+      }
       // Serialize booking creation so two simultaneous requests cannot claim the same start slot.
       await client.query('SELECT pg_advisory_xact_lock(134678916, 1)');
       const activeOrders = await client.query("SELECT id,payload FROM orders WHERE status NOT IN ('cancelled','done')");
@@ -829,6 +856,8 @@ async function api(req, res, url) {
       }
       const result = await client.query(`INSERT INTO orders(id,user_id,title,service,package_name,price,payload,status)
         VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8) RETURNING *`, [id, user.id, title, service, packageName, price, JSON.stringify(payload), status]);
+      await recordOrderStatusChange(client, id, null, status, user.id, 'customer', 'Khách tạo đơn.');
+      if (idempotencyKey) await client.query('INSERT INTO order_request_keys(user_id,idempotency_key,request_hash,order_id) VALUES($1,$2,$3,$4)', [user.id, idempotencyKey, requestHash, id]);
       await client.query('INSERT INTO order_slot_reservations(order_id,slot_at) VALUES($1,$2)', [id, new Date(schedule.start.timestamp)]);
       if (price !== null) await client.query(`INSERT INTO payments(order_id,amount,transfer_reference) VALUES($1,$2,$1)`, [id, price]);
       const savedOrder = { ...result.rows[0], customer_email: user.email, customer_name: user.name };
@@ -855,6 +884,7 @@ async function api(req, res, url) {
         if (!found.rowCount) fail(404, 'Không tìm thấy đơn này trong tài khoản của bạn.');
         fail(409, 'Đơn này không thể tự hủy. Nếu bạn đã chuyển khoản hoặc studio đang xử lý, hãy liên hệ studio.');
       }
+      await recordOrderStatusChange(client, id, result.rows[0].status === 'cancelled' ? (result.rows[0].price == null ? 'quote' : 'awaiting_payment') : null, 'cancelled', user.id, 'customer', 'Khách hủy đơn.');
       await client.query("UPDATE payments SET status='cancelled' WHERE order_id=$1 AND status='pending'", [id]);
       await client.query('UPDATE order_slot_reservations SET active=FALSE WHERE order_id=$1', [id]);
       await client.query('COMMIT');
@@ -875,6 +905,7 @@ async function api(req, res, url) {
         if (!found.rowCount) fail(404, 'Đơn không tồn tại.'); fail(409, 'Đơn này không còn chờ thanh toán.');
       }
       await client.query(`UPDATE payments SET status='reported',reported_at=NOW() WHERE order_id=$1 AND status='pending'`, [id]);
+      await recordOrderStatusChange(client, id, 'awaiting_payment', 'awaiting_review', user.id, 'customer', 'Khách báo đã chuyển khoản.');
       await client.query('COMMIT'); return json(res, 200, { order: orderPublic(result.rows[0]) });
     } catch (error) { try { await client.query('ROLLBACK'); } catch {} throw error; } finally { client.release(); }
   }
@@ -1101,22 +1132,76 @@ async function api(req, res, url) {
   }
 
   if (url.pathname === '/api/admin/orders' && req.method === 'GET') {
-    requireAdmin(user); const status = url.searchParams.get('status') || '', q = (url.searchParams.get('q') || '').trim();
+    requireAdmin(user); const status = url.searchParams.get('status') || '', q = (url.searchParams.get('q') || '').trim().slice(0, 160);
+    const due = url.searchParams.get('due') || '';
+    if (due && !/^\d{4}-\d{2}-\d{2}$/.test(due)) fail(400, 'Ngày hạn giao không hợp lệ.');
+    const page = Math.max(1, Math.min(100000, Number.parseInt(url.searchParams.get('page') || '1', 10) || 1));
+    const pageSize = Math.max(5, Math.min(100, Number.parseInt(url.searchParams.get('pageSize') || '20', 10) || 20));
+    const offset = (page - 1) * pageSize;
+    const countResult = await pool.query(
+      `SELECT COUNT(*)::int AS total FROM orders o JOIN users u ON u.id=o.user_id
+       WHERE ($1='' OR o.status=$1) AND ($2='' OR CONCAT_WS(' ',o.id,o.title,u.email,u.name,o.service) ILIKE $3)
+         AND ($4='' OR o.payload->>'d2'=$4)`,
+      [status, q, `%${q}%`, due]
+    );
+    const statusCountsResult = await pool.query(
+      `SELECT COUNT(*) FILTER (WHERE o.status='quote')::int AS quote,
+              COUNT(*) FILTER (WHERE o.status='awaiting_payment')::int AS awaiting_payment,
+              COUNT(*) FILTER (WHERE o.status='awaiting_review')::int AS awaiting_review,
+              COUNT(*) FILTER (WHERE o.status='ready')::int AS ready,
+              COUNT(*) FILTER (WHERE o.status='accepted')::int AS accepted,
+              COUNT(*) FILTER (WHERE o.status='in_progress')::int AS in_progress,
+              COUNT(*) FILTER (WHERE o.status='done')::int AS done,
+              COUNT(*) FILTER (WHERE o.status='cancelled')::int AS cancelled
+       FROM orders o JOIN users u ON u.id=o.user_id
+       WHERE ($1='' OR CONCAT_WS(' ',o.id,o.title,u.email,u.name,o.service) ILIKE $2)
+         AND ($3='' OR o.payload->>'d2'=$3)`,
+      [q, `%${q}%`, due]
+    );
     const result = await pool.query(
       `SELECT o.*, u.email AS customer_email, u.name AS customer_name, p.method AS payment_method
        FROM orders o
        JOIN users u ON u.id=o.user_id
        LEFT JOIN payments p ON p.order_id=o.id
        WHERE ($1='' OR o.status=$1) AND ($2='' OR CONCAT_WS(' ',o.id,o.title,u.email,u.name,o.service) ILIKE $3)
-       ORDER BY o.created_at DESC`,
-      [status, q, `%${q}%`]
+         AND ($6='' OR o.payload->>'d2'=$6)
+       ORDER BY o.created_at DESC,o.id DESC LIMIT $4 OFFSET $5`,
+      [status, q, `%${q}%`, pageSize, offset, due]
     );
-    return json(res, 200, { orders: result.rows.map(orderPublic) });
+    const total = Number(countResult.rows[0]?.total || 0);
+    return json(res, 200, { orders: result.rows.map(orderPublic), page, pageSize, total, pageCount: Math.ceil(total / pageSize), statusCounts: statusCountsResult.rows[0] || {} });
+  }
+  const auditMatch = url.pathname.match(/^\/api\/admin\/orders\/([^/]+)\/history$/);
+  if (auditMatch && req.method === 'GET') {
+    requireAdmin(user);
+    const result = await pool.query(`SELECT from_status,to_status,actor_role,note,created_at
+      FROM order_status_history WHERE order_id=$1 ORDER BY id ASC LIMIT 200`, [decodeURIComponent(auditMatch[1])]);
+    return json(res, 200, { history: result.rows });
   }
   if (url.pathname === '/api/admin/notifications/status' && req.method === 'GET') {
     requireAdmin(user);
     const result = await pool.query("SELECT (SELECT COUNT(*) FROM email_outbox WHERE status IN ('pending','processing')) AS email_pending, (SELECT COUNT(*) FROM email_outbox WHERE attempts>0 AND status='pending') AS email_retrying, (SELECT MIN(next_attempt_at) FROM email_outbox WHERE status='pending') AS email_next_retry, (SELECT MAX(updated_at) FROM email_outbox WHERE last_error<>'') AS email_last_failure, (SELECT COUNT(*) FROM push_subscriptions s JOIN users u ON u.id=s.user_id WHERE u.role='admin' AND lower(u.email)=ANY($1::text[])) AS admin_push_subscriptions, (SELECT COUNT(*) FROM push_outbox WHERE status IN ('pending','processing')) AS push_pending", [[...ADMIN_EMAILS]]);
     return json(res, 200, { emailConfigured: Boolean(mailTransport), pushEnabled: PUSH_ENABLED, ...result.rows[0] });
+  }
+  if (url.pathname === '/api/admin/notifications/retry' && req.method === 'POST') {
+    requireAdmin(user);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const email = await client.query("UPDATE email_outbox SET next_attempt_at=NOW(),updated_at=NOW() WHERE status='pending' AND attempts>0");
+      const push = await client.query("UPDATE push_outbox SET next_attempt_at=NOW(),updated_at=NOW() WHERE status='pending' AND attempts>0");
+      await client.query('COMMIT');
+      void runEmailWorker(); void runPushWorker();
+      return json(res, 200, { email: email.rowCount, push: push.rowCount });
+    } catch (error) { try { await client.query('ROLLBACK'); } catch {} throw error; } finally { client.release(); }
+  }
+  if (url.pathname === '/api/admin/diagnostics' && req.method === 'GET') {
+    requireAdmin(user);
+    const result = await pool.query(`SELECT
+      (SELECT COUNT(*)::int FROM payment_webhook_events WHERE processed=FALSE AND created_at>NOW()-INTERVAL '24 hours') AS unmatched_payments_24h,
+      (SELECT COUNT(*)::int FROM email_outbox WHERE status='pending' AND attempts>0) AS email_retries,
+      (SELECT COUNT(*)::int FROM push_outbox WHERE status='pending' AND attempts>0) AS push_retries`);
+    return json(res, 200, { database: 'ok', webhookConfigured: Boolean(PAYMENT_WEBHOOK_SECRET), storage: R2_ENABLED ? 'r2' : 'postgresql', ...result.rows[0] });
   }
   if (url.pathname === '/api/admin/push-subscriptions' && req.method === 'POST') {
     requireAdmin(user); if (!PUSH_ENABLED) fail(503, 'Thông báo đẩy chưa được cấu hình trên máy chủ.');
@@ -1153,6 +1238,7 @@ async function api(req, res, url) {
          WHERE id=$3 RETURNING *`,
         [price, note, id]
       );
+      await recordOrderStatusChange(client, id, 'quote', 'awaiting_payment', user.id, 'admin', 'Studio gửi báo giá.');
       await client.query(
         `INSERT INTO payments(order_id,amount,method,status,transfer_reference)
          VALUES($1,$2,'vietqr_transfer','pending',$1)
@@ -1195,6 +1281,7 @@ async function api(req, res, url) {
          WHERE id=$1 RETURNING *`,
         [id, reason]
       );
+      await recordOrderStatusChange(client, id, existing.status, 'cancelled', user.id, 'admin', reason);
       await client.query("UPDATE payments SET status='cancelled' WHERE order_id=$1 AND status IN ('pending','reported')", [id]);
       await client.query('UPDATE order_slot_reservations SET active=FALSE WHERE order_id=$1', [id]);
       await createUserNotification(
@@ -1227,6 +1314,7 @@ async function api(req, res, url) {
         const found = await client.query('SELECT id FROM orders WHERE id=$1', [id]); await client.query('ROLLBACK');
         if (!found.rowCount) fail(404, 'Đơn không tồn tại.'); fail(409, 'Trạng thái đơn vừa thay đổi. Tải lại bảng quản trị.');
       }
+      await recordOrderStatusChange(client, id, expected, next, user.id, 'admin');
       const customerRow = (await client.query('SELECT u.id,u.email,u.name FROM users u JOIN orders o ON o.user_id=u.id WHERE o.id=$1', [id])).rows[0];
       if (next === 'ready') await client.query(`UPDATE payments SET status='verified',verified_at=NOW() WHERE order_id=$1`, [id]);
       if (next === 'done') await client.query('UPDATE order_slot_reservations SET active=FALSE WHERE order_id=$1', [id]);
@@ -1248,6 +1336,11 @@ async function api(req, res, url) {
 }
 
 const files = { '/': ['index.html', 'text/html; charset=utf-8'], '/index.html': ['index.html', 'text/html; charset=utf-8'], '/privacy.html': ['privacy.html', 'text/html; charset=utf-8'], '/terms.html': ['terms.html', 'text/html; charset=utf-8'], '/script.js': ['script.js', 'text/javascript; charset=utf-8'], '/pricing-data.js': ['pricing-data.js', 'text/javascript; charset=utf-8'], '/chatbot.js': ['chatbot.js', 'text/javascript; charset=utf-8'], '/google-config.js': ['google-config.js', 'text/javascript; charset=utf-8'], '/service-worker.js': ['service-worker.js', 'text/javascript; charset=utf-8'], '/style.css': ['style.css', 'text/css; charset=utf-8'], '/assets/bank-qr.png': ['assets/bank-qr.png', 'image/png'] };
+files['/hero-carousel.js'] = ['hero-carousel.js', 'text/javascript; charset=utf-8'];
+for (const name of ['banner', 'services', 'pricing', 'deadlines', 'support']) {
+  const asset = `f4t-studio-${name}.png`;
+  files[`/assets/${asset}`] = [`assets/${asset}`, 'image/png'];
+}
 function isAllowedOrigin(origin) {
   if (!origin) return false;
   if (WEB_ORIGINS.has(origin.replace(/\/+$/, ''))) return true;
@@ -1255,6 +1348,15 @@ function isAllowedOrigin(origin) {
   try { const parsed = new URL(origin); return parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1'); } catch { return false; }
 }
 const server = http.createServer(async (req, res) => {
+  const requestId = crypto.randomUUID();
+  const startedAt = Date.now();
+  res.setHeader('X-Request-Id', requestId);
+  res.on('finish', () => {
+    if (req.method !== 'GET' || res.statusCode >= 500) {
+      const orderId = /\/orders\/(F4T[A-F0-9]{8})(?:\/|$)/i.exec(req.url || '')?.[1] || null;
+      console.info(JSON.stringify({ event: 'http_request', requestId, method: req.method, status: res.statusCode, durationMs: Date.now() - startedAt, orderId }));
+    }
+  });
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin'); res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   if (PROD) res.setHeader('Strict-Transport-Security', 'max-age=31536000');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()'); const origin = req.headers.origin;
@@ -1263,15 +1365,16 @@ const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     if (req.method === 'OPTIONS' && url.pathname.startsWith('/api/')) {
       if (!isAllowedOrigin(origin)) { res.writeHead(403); return res.end(); }
-      res.writeHead(204, { 'Access-Control-Allow-Methods': 'GET,POST,PUT,PATCH,OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Max-Age': '600' }); return res.end();
+      res.writeHead(204, { 'Access-Control-Allow-Methods': 'GET,POST,PUT,PATCH,OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type, Idempotency-Key', 'Access-Control-Max-Age': '600' }); return res.end();
     }
     if (url.pathname.startsWith('/api/')) return await api(req, res, url);
     const file = files[url.pathname]; if (!file || (req.method !== 'GET' && req.method !== 'HEAD')) { res.writeHead(404); return res.end('Not found'); }
     const contents = fs.readFileSync(path.join(ROOT, file[0]));
     res.writeHead(200, { 'Content-Type': file[1], 'Content-Length': contents.length, 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff' }); return res.end(req.method === 'HEAD' ? undefined : contents);
   } catch (error) {
-    if (res.headersSent) return res.destroy(); const status = error.status || 500; if (status >= 500) console.error(error);
-    return json(res, status, { error: status >= 500 ? 'Máy chủ gặp lỗi. Vui lòng thử lại.' : error.message });
+    if (res.headersSent) return res.destroy(); const status = error.status || 500;
+    if (status >= 500) console.error(JSON.stringify({ event: 'request_error', requestId, code: String(error.code || error.name || 'Error').slice(0, 80) }));
+    return json(res, status, { error: status >= 500 ? 'Máy chủ gặp lỗi. Vui lòng thử lại.' : error.message, requestId });
   }
 });
 

@@ -18,7 +18,7 @@
     <header class="nav" id="top">
         <a class="logo" href="#top"><i>F4T</i>F4T <span>Studio</span></a>
         <nav class="nl" aria-label="Điều hướng chính">
-            <div class="dd"><button type="button" id="n-viec">Dịch vụ <span class="bg hot">HOT</span><svg
+            <div class="dd"><button type="button" id="n-viec">Dịch vụ <svg
                         viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8">
                         <path d="M2 4l4 4 4-4" />
                     </svg></button>
@@ -51,9 +51,9 @@
                         <path d="M6 9a6 6 0 1112 0c0 6 2 7 2 7H4s2-1 2-7zM10 20a2 2 0 004 0" />
                     </svg><span class="notification-dot" id="notificationDot" aria-hidden="true"></span><span
                         class="notification-badge" id="notificationBadge" hidden>0</span></button>
-                <section class="notification-panel" id="notificationPanel" role="dialog" aria-label="Thông Báo" hidden>
+                <section class="notification-panel" id="notificationPanel" role="dialog" aria-label="Thông báo" hidden>
                     <div class="notification-head">
-                        <h2>Thông Báo</h2>
+                        <h2>Thông báo</h2>
                         <button type="button" class="notification-read-all" id="notificationMarkAllRead" hidden>Đánh dấu
                             đã đọc</button>
                     </div>
@@ -69,10 +69,8 @@
                                 <path d="M3 10v4h4l5 4V6l-5 4H3zm12-1a4 4 0 010 6m2-9a7 7 0 010 12" />
                             </svg></span>
                         <div class="notification-copy">
-                            <div><span class="notification-tag">F4T STUDIO</span><b>CHÀO MỪNG BẠN ĐẾN VỚI DỊCH VỤ CỦA
-                                    F4T STUDIO</b></div>
-                            <p>💜 F4T Studio rất vui được đồng hành cùng bạn. Hãy khám phá dịch vụ và đặt lịch khi bạn
-                                sẵn sàng.</p>
+                            <div><span class="notification-tag">F4T Studio</span><b>Dịch vụ và đặt lịch tại F4T Studio</b></div>
+                            <p>Xem các dịch vụ, chọn thời hạn và gửi yêu cầu khi bạn sẵn sàng.</p>
                             <time id="notificationDate"></time>
                         </div>
                     </article>
@@ -156,10 +154,23 @@
     </header>
 
 
-    <div class="hero">
-        <h1>Giao việc, chọn hạn, nhận kết quả đúng giờ.</h1>
-        <p>Thiết kế slide, dựng video, dịch thuật, viết content, Rush Coursera. Đặt lịch trong hai phút, chúng tôi xác
-            nhận trong vòng hai giờ.</p>
+    <div class="hero hero-carousel" id="heroCarousel" aria-label="Banner giới thiệu F4T Studio" aria-roledescription="carousel">
+        <div class="hero-slides">
+            <img class="hero-banner is-active" src="assets/f4t-studio-banner.png" alt="F4T Studio — đặt dịch vụ sáng tạo, nhận kết quả đúng hẹn" fetchpriority="high">
+            <img class="hero-banner" src="assets/f4t-studio-services.png" alt="F4T Studio — đầy đủ dịch vụ sáng tạo trong một nền tảng" loading="lazy">
+            <img class="hero-banner" src="assets/f4t-studio-pricing.png" alt="F4T Studio — chi phí tối ưu, giá cạnh tranh" loading="lazy">
+            <img class="hero-banner" src="assets/f4t-studio-deadlines.png" alt="F4T Studio — phản hồi nhanh, bàn giao đúng hẹn" loading="lazy">
+            <img class="hero-banner" src="assets/f4t-studio-support.png" alt="F4T Studio — lắng nghe và đồng hành cùng bạn" loading="lazy">
+        </div>
+        <button class="hero-arrow hero-prev" type="button" aria-label="Xem banner trước">‹</button>
+        <button class="hero-arrow hero-next" type="button" aria-label="Xem banner tiếp theo">›</button>
+        <div class="hero-dots" aria-label="Chọn banner">
+            <button type="button" aria-label="Banner 1" aria-pressed="true"></button>
+            <button type="button" aria-label="Banner 2" aria-pressed="false"></button>
+            <button type="button" aria-label="Banner 3" aria-pressed="false"></button>
+            <button type="button" aria-label="Banner 4" aria-pressed="false"></button>
+            <button type="button" aria-label="Banner 5" aria-pressed="false"></button>
+        </div>
     </div>
     <div class="band" aria-label="Các công việc F4T Studio nhận làm">
         <div id="mq"></div>
@@ -186,7 +197,7 @@
                     <div class="fl w"><label class="t" for="ti">Tên công việc</label><input type="text" id="ti"
                             placeholder="VD: Slide báo cáo quý 4"></div>
                     <div class="fl w"><label class="t" for="ds">Mô tả yêu cầu</label><textarea id="ds"
-                            placeholder="Nội dung chính, số lượng, phong cách mong muốn, tài liệu tham khảo, coursera thì nhắn tài khoản mật khẩu gmail vào đây"></textarea>
+                            placeholder="Nêu nội dung, số lượng, phong cách và tài liệu tham khảo. Không gửi mật khẩu hoặc mã xác thực. Với yêu cầu liên quan đến Coursera, hãy liên hệ studio để thống nhất cách làm an toàn."></textarea>
                     </div>
                     <div class="fl w order-upload-field">
                         <label class="t" for="orderInputFiles">Tài liệu đính kèm (tùy chọn)</label>
@@ -230,7 +241,7 @@
                 <h2>Thông tin liên hệ</h2>
                 <p>Chọn cách thuận tiện để F4T Studio xác nhận đơn và trao đổi bản nháp.</p>
                 <div class="contact-card">
-                    <span class="contact-step">BƯỚC CUỐI · NHẬN PHẢN HỒI</span>
+                    <span class="contact-step">Bước cuối · Nhận phản hồi</span>
                     <div class="contact-options" role="radiogroup" aria-label="Chọn kênh liên hệ">
                         <label class="contact-option"><input type="radio" name="contactChannel" value="email"
                                 checked><span><b>Email</b><small>Nhận xác nhận và trao đổi qua
@@ -289,7 +300,7 @@
                 <h3>Hỗ trợ</h3><a href="#goi">Bảng giá</a><a href="#tg">Thời gian</a><a href="#lh">Liên hệ</a><button
                     type="button" id="footerAssistant">Chat với trợ lý</button>
             </div>
-            <div class="footer-contact"><span class="footer-kicker">F4T STUDIO</span>
+            <div class="footer-contact"><span class="footer-kicker">F4T Studio</span>
                 <h3>Cùng bạn hoàn thành<br>công việc tốt hơn.</h3>
                 <p>Để lại yêu cầu, chúng tôi sẽ phản hồi qua thông tin liên hệ bạn cung cấp.</p>
             </div>
@@ -314,7 +325,7 @@
                     class="faq-chat-close" id="faqClose" aria-label="Thu nhỏ chat">×</button>
             </div>
             <div class="faq-chat-messages" id="faqMessages" role="log" aria-live="polite" aria-relevant="additions">
-                <div class="faq-message bot"><span>Chào bạn! Mình có thể giúp bạn tìm hiểu dịch vụ, xem cách tính giá,
+                <div class="faq-message bot"><span>Mình có thể giúp bạn tìm hiểu dịch vụ, xem cách tính giá,
                         đặt lịch hoặc thanh toán. Bạn muốn hỏi gì?</span></div>
             </div>
             <div class="faq-suggestions" aria-label="Câu hỏi gợi ý">
@@ -514,7 +525,7 @@
                         <path d="M20 32l7.5 7.5L43 24" />
                     </svg>
                 </div>
-                <h2 class="auth-title" id="successTitle">Đăng nhập thành công!</h2>
+                <h2 class="auth-title" id="successTitle">Đăng nhập thành công</h2>
                 <p class="auth-sub" id="successSub">Chào mừng bạn trở lại.</p>
                 <button type="button" class="btn auth-submit" id="successClose">Tiếp tục</button>
             </div>
@@ -609,7 +620,7 @@
 
             <div class="profile-panel" id="pAdmin" hidden>
                 <div class="admin-welcome">
-                    <div><span class="admin-kicker">F4T STUDIO · QUẢN TRỊ</span>
+                    <div><span class="admin-kicker">F4T Studio · Quản trị</span>
                         <h3>Quản lý đơn hàng</h3>
                         <p>Theo dõi thanh toán và tiến độ công việc của khách hàng.</p>
                     </div><span class="admin-live"><i></i> Bảng điều khiển</span>
@@ -624,6 +635,8 @@
                     </div>
                     <p class="admin-delivery-status" id="adminDeliveryStatus" role="status">Đang kiểm tra trạng thái gửi
                         email…</p>
+                    <button type="button" class="pay-btn" id="adminRetryDelivery">Thử gửi lại thông báo lỗi</button>
+                    <p class="admin-delivery-status" id="adminDiagnostics" role="status"></p>
                 </div>
                 <div class="admin-stats">
                     <div><small>Chờ thanh toán</small><b id="adminCountPayment">0</b></div>
@@ -651,10 +664,20 @@
                     <button type="button" data-admin-filter="in_progress" aria-pressed="false">Đang làm</button>
                     <button type="button" data-admin-filter="done" aria-pressed="false">Hoàn thành</button>
                 </div>
+                <div class="admin-due-filter">
+                    <label for="adminDueDate">Hạn giao</label>
+                    <input type="date" id="adminDueDate">
+                    <button type="button" class="pay-btn" id="adminClearDue">Xóa ngày lọc</button>
+                </div>
                 <div class="profile-history-empty admin-empty" id="adminEmpty">
                     <p>Chưa có đơn hàng.</p><span>Đơn đặt mới sẽ hiện tại đây.</span>
                 </div>
                 <div class="profile-history-list" id="adminList"></div>
+                <nav class="admin-pager" id="adminPager" aria-label="Phân trang đơn hàng">
+                    <button type="button" class="pay-btn" id="adminPrevPage">Trang trước</button>
+                    <span id="adminPageLabel" aria-live="polite">Trang 1 / 1</span>
+                    <button type="button" class="pay-btn" id="adminNextPage">Trang sau</button>
+                </nav>
             </div>
         </div>
     </div>
@@ -675,6 +698,7 @@
     <script src="pricing-data.js?v=server-pricing1"></script>
     <script src="script.js?v=upload-design2"></script>
     <script src="chatbot.js?v=studio-auth1"></script>
+    <script src="hero-carousel.js" defer></script>
 </body>
 
 </html>

@@ -175,6 +175,7 @@ $('fm').onsubmit = async function (e) {
     } catch (error) {
         $('er').textContent = error.message || 'Không gửi được đơn. Hãy thử lại.'; submitButton.disabled = false; return;
     }
+    F4TAuth.finishOrderRequest();
     var uploadErrors = [];
     if (saved && pendingOrderFiles.length) {
         $('er').textContent = '';
@@ -502,7 +503,7 @@ draw(); upd();
         var response;
         try { response = await fetch(API_BASE + path, {
             method: options.method || 'GET', credentials: 'include',
-            headers: options.body ? { 'Content-Type': 'application/json' } : {},
+            headers: Object.assign({}, options.body ? { 'Content-Type': 'application/json' } : {}, options.headers || {}),
             body: options.body ? JSON.stringify(options.body) : undefined
         }); } catch (error) {
             if (error && error.name === 'TypeError') throw new Error('Không kết nối được máy chủ F4T Studio. Hãy khởi động backend bằng lệnh npm start.');
@@ -593,7 +594,7 @@ draw(); upd();
     function handleGoogleCredential(response) {
         apiRequest('/api/auth/google', { method: 'POST', body: { credential: response.credential } }).then(function (result) {
             setCurrentUser(result.user); googleStatus('');
-            showSuccess('Đăng nhập Google thành công!', 'Chào mừng ' + result.user.name + ' đến với F4T Studio.');
+            showSuccess('Đăng nhập Google thành công', 'Bạn đã đăng nhập vào F4T Studio.');
         }).catch(function (error) { googleStatus(error.message || 'Không thể đăng nhập Google. Hãy thử lại.'); });
     }
     function initGoogleButtons() {
@@ -782,7 +783,7 @@ draw(); upd();
             lGo.classList.remove('is-busy'); lGo.removeAttribute('aria-busy'); lGo.classList.add('is-ok'); lLive.textContent = T403.ok;
             setTimeout(function () {
                 lGo.classList.remove('is-ok');
-                showSuccess('Đăng nhập thành công!', 'Chào mừng bạn trở lại, ' + u.name + '!');
+                showSuccess('Đăng nhập thành công', 'Chào mừng bạn trở lại, ' + u.name + '.');
             }, rm ? 300 : 700);
         } catch (error) {
             lGo.classList.remove('is-busy'); lGo.removeAttribute('aria-busy');
@@ -975,7 +976,10 @@ draw(); upd();
 
     /* Đơn đặt lịch */
     async function addOrder(order) {
-        var result = await apiRequest('/api/orders', { method: 'POST', body: order });
+        if (!pendingOrderIdempotencyKey) pendingOrderIdempotencyKey = (window.crypto && crypto.randomUUID) ? crypto.randomUUID().replace(/-/g, '') : Date.now().toString(36) + Math.random().toString(36).slice(2);
+        var result;
+        try { result = await apiRequest('/api/orders', { method: 'POST', body: order, headers: { 'Idempotency-Key': pendingOrderIdempotencyKey } }); }
+        catch (error) { if (error.status && error.status < 500) pendingOrderIdempotencyKey = ''; throw error; }
         return result.order;
     }
     async function requestPaymentReview(id) {
@@ -1031,6 +1035,10 @@ draw(); upd();
     var pTabs = { info: ['ptabInfo', 'pInfo'], history: ['ptabHistory', 'pHistory'], pay: ['ptabPay', 'pPay'], admin: ['ptabAdmin', 'pAdmin'] };
     var adminMode = false;
     var adminFilter = 'all';
+    var adminPage = 1;
+    var adminRequestSequence = 0;
+    var adminSearchTimer;
+    var pendingOrderIdempotencyKey = '';
     var knownAdminOrderIds = null;
     document.getElementById('ptabAdmin').hidden = !adminMode;
     var fName = document.getElementById('profName'), fPhone = document.getElementById('profPhone');
@@ -1086,6 +1094,19 @@ draw(); upd();
     function statusInfo(o) {
         var m = { awaiting_payment: ['pending', 'Chờ thanh toán'], awaiting_review: ['pending', 'Chờ duyệt thanh toán'], ready: ['ready', 'Đã duyệt · chờ nhận đơn'], accepted: ['accepted', 'Đã nhận đơn'], in_progress: ['working', 'Đang thực hiện'], confirmed: ['ready', 'Đã xác nhận'], quote: ['pending', 'Chờ báo giá'], pending: ['pending', 'Chờ xác nhận'], done: ['done', 'Hoàn thành'], cancelled: ['cancelled', 'Đã hủy'] };
         return m[o.status] || m.pending
+    }
+    function orderTimeline(o) {
+        var stages = ['Đã gửi yêu cầu', 'Đã xác nhận thanh toán', 'Đã nhận đơn', 'Đang thực hiện', 'Hoàn thành'];
+        var rank = { quote: 0, awaiting_payment: 0, awaiting_review: 0, ready: 1, accepted: 2, in_progress: 3, done: 4, cancelled: -1 }[o.status];
+        var list = el('ol', 'order-timeline');
+        list.setAttribute('aria-label', 'Tiến độ đơn hàng');
+        stages.forEach(function (label, index) {
+            var item = el('li', index <= rank ? 'is-done' : '', label);
+            if (index === rank) item.setAttribute('aria-current', 'step');
+            list.appendChild(item);
+        });
+        if (o.status === 'cancelled') list.setAttribute('aria-label', 'Đơn đã hủy');
+        return list;
     }
     var openOrderWorkspaces = new Set();
     var draftChatByOrder = {};
@@ -1336,6 +1357,7 @@ draw(); upd();
             hd.appendChild(el('b', null, o.title));
             var status = statusInfo(o); hd.appendChild(el('span', 'history-badge ' + status[0], status[1]));
             c.appendChild(hd);
+            c.appendChild(orderTimeline(o));
             var rows = [['Mã đơn', o.id], ['Dịch vụ', o.job], ['Gói', o.pkg], ['Giá', o.price != null ? money(o.price) : 'Báo giá riêng'],
             ['Bắt đầu', vd(o.d1, o.h1)], ['Hạn giao', vd(o.d2, o.h2)], ['Thanh toán', o.paid ? 'Đã thanh toán' : 'Chưa thanh toán'],
             ['Đặt lúc', new Date(o.created).toLocaleString('vi-VN')]];
@@ -1436,24 +1458,28 @@ draw(); upd();
         }
         knownAdminOrderIds = latestIds;
     }
+    async function pollAdminOrders() {
+        try { trackAdminOrders((await apiRequest('/api/admin/orders?page=1&pageSize=20')).orders || []); } catch (error) { }
+    }
     async function renderAdmin() {
-        var box = document.getElementById('adminList'), empty = document.getElementById('adminEmpty'), orders = [];
+        var box = document.getElementById('adminList'), empty = document.getElementById('adminEmpty'), orders = [], result = {};
+        var requestSequence = ++adminRequestSequence;
         box.innerHTML = '';
-        try { orders = (await apiRequest('/api/admin/orders')).orders || [] }
-        catch (error) { empty.hidden = false; empty.querySelector('p').textContent = 'Không tải được đơn quản trị.'; empty.querySelector('span').textContent = error.message; return }
-        trackAdminOrders(orders);
-        var counts = { awaiting_payment: 0, awaiting_review: 0, ready: 0, in_progress: 0 };
-        orders.forEach(function (o) { if (counts[o.status] != null) counts[o.status]++ });
+        empty.hidden = false; empty.querySelector('p').textContent = 'Đang tải đơn hàng…'; empty.querySelector('span').textContent = '';
+        var query = (document.getElementById('adminSearch').value || '').trim();
+        var due = document.getElementById('adminDueDate').value || '';
+        try {
+            result = await apiRequest('/api/admin/orders?status=' + encodeURIComponent(adminFilter === 'all' ? '' : adminFilter) + '&q=' + encodeURIComponent(query) + '&due=' + encodeURIComponent(due) + '&page=' + adminPage + '&pageSize=20');
+            if (requestSequence !== adminRequestSequence) return;
+            orders = result.orders || [];
+        }
+        catch (error) { if (requestSequence !== adminRequestSequence) return; empty.hidden = false; empty.querySelector('p').textContent = 'Không tải được đơn quản trị.'; empty.querySelector('span').textContent = error.message; return }
+        var counts = result.statusCounts || {};
         document.getElementById('adminCountPayment').textContent = counts.awaiting_payment;
         document.getElementById('adminCountReview').textContent = counts.awaiting_review;
         document.getElementById('adminCountReady').textContent = counts.ready;
         document.getElementById('adminCountWorking').textContent = counts.in_progress;
-        var query = (document.getElementById('adminSearch').value || '').trim().toLowerCase();
-        var shown = orders.filter(function (o) {
-            var matchesFilter = adminFilter === 'all' || o.status === adminFilter;
-            var haystack = [o.id, o.title, o.customerName, o.customerEmail, o.job].join(' ').toLowerCase();
-            return matchesFilter && (!query || haystack.indexOf(query) >= 0)
-        });
+        var shown = orders;
         box.innerHTML = ''; empty.hidden = shown.length > 0;
         empty.querySelector('p').textContent = orders.length ? 'Không tìm thấy đơn phù hợp.' : 'Chưa có đơn hàng.';
         empty.querySelector('span').textContent = orders.length ? 'Thử đổi bộ lọc hoặc từ khoá tìm kiếm.' : 'Đơn đặt mới sẽ hiện tại đây.';
@@ -1477,6 +1503,11 @@ draw(); upd();
                 var qFields = el('div', 'admin-quote-fields');
                 var priceInp = document.createElement('input'); priceInp.type = 'number'; priceInp.min = '1000'; priceInp.step = '1000'; priceInp.placeholder = 'Giá (VNĐ), vd: 150000';
                 var noteInp = document.createElement('input'); noteInp.type = 'text'; noteInp.maxLength = 500; noteInp.placeholder = 'Ghi chú báo giá cho khách (tùy chọn)';
+                var template = document.createElement('select'); template.setAttribute('aria-label', 'Mẫu ghi chú báo giá');
+                ['', 'Giá bao gồm 2 lần chỉnh sửa.', 'Giá bao gồm file nguồn và 2 lần chỉnh sửa.', 'Vui lòng trao đổi thêm về phạm vi công việc.'].forEach(function (value) {
+                    var option = document.createElement('option'); option.value = value; option.textContent = value || 'Chọn mẫu ghi chú'; template.appendChild(option);
+                });
+                template.addEventListener('change', function () { if (template.value) noteInp.value = template.value; });
                 var quoteBtn = el('button', 'pay-btn', 'Gửi báo giá'); quoteBtn.type = 'button';
                 quoteBtn.addEventListener('click', async function () {
                     var priceVal = Number(priceInp.value);
@@ -1491,7 +1522,7 @@ draw(); upd();
                         showNotice(error.message || 'Không gửi được báo giá.', false);
                     }
                 });
-                qFields.appendChild(priceInp); qFields.appendChild(noteInp); qFields.appendChild(quoteBtn);
+                qFields.appendChild(priceInp); qFields.appendChild(template); qFields.appendChild(noteInp); qFields.appendChild(quoteBtn);
                 quoteBox.appendChild(qFields);
                 c.appendChild(quoteBox);
             }
@@ -1514,6 +1545,21 @@ draw(); upd();
                 if (o.status === 'awaiting_review') actions.appendChild(el('small', 'admin-check-hint', 'Chỉ duyệt sau khi đã kiểm tra tiền vào tài khoản.'));
             }
             actions.appendChild(ws.toggleBtn);
+            var auditButton = el('button', 'pay-btn', 'Lịch sử thao tác'); auditButton.type = 'button';
+            var auditPanel = el('div', 'order-audit'); auditPanel.hidden = true;
+            auditButton.addEventListener('click', async function () {
+                if (!auditPanel.hidden) { auditPanel.hidden = true; return; }
+                auditPanel.hidden = false; auditPanel.textContent = 'Đang tải lịch sử…';
+                try {
+                    var data = await apiRequest('/api/admin/orders/' + encodeURIComponent(o.id) + '/history');
+                    auditPanel.replaceChildren();
+                    if (!data.history.length) auditPanel.textContent = 'Chưa có lịch sử thao tác.';
+                    data.history.forEach(function (event) {
+                        auditPanel.appendChild(el('p', null, new Date(event.created_at).toLocaleString('vi-VN') + ' · ' + (event.actor_role === 'admin' ? 'Studio' : event.actor_role === 'customer' ? 'Khách' : 'Hệ thống') + ' · ' + statusInfo({ status: event.to_status })[1] + (event.note ? ' · ' + event.note : '')));
+                    });
+                } catch (error) { auditPanel.textContent = error.message || 'Không tải được lịch sử.'; }
+            });
+            actions.appendChild(auditButton);
             if (o.status !== 'done' && o.status !== 'cancelled') {
                 var cancelAdminBtn = el('button', 'cancel-order-btn', 'Hủy đơn'); cancelAdminBtn.type = 'button';
                 cancelAdminBtn.style.marginTop = '0';
@@ -1534,9 +1580,13 @@ draw(); upd();
                 actions.appendChild(cancelAdminBtn);
             }
             c.appendChild(actions);
+            c.appendChild(auditPanel);
             c.appendChild(ws.wrap);
             box.appendChild(c)
-        })
+        });
+        document.getElementById('adminPageLabel').textContent = 'Trang ' + (result.page || 1) + ' / ' + Math.max(1, result.pageCount || 0) + ' · ' + (result.total || 0) + ' đơn';
+        document.getElementById('adminPrevPage').disabled = adminPage <= 1;
+        document.getElementById('adminNextPage').disabled = adminPage >= (result.pageCount || 1);
     }
     var adminPushToggle = document.getElementById('adminPushToggle');
     var adminPushStatus = document.getElementById('adminPushStatus');
@@ -1588,11 +1638,22 @@ draw(); upd();
             if (Number(data.push_pending || 0)) parts.push('Thông báo đẩy đang chờ thử gửi lại: ' + Number(data.push_pending) + '.');
             adminDeliveryStatus.textContent = parts.join(' ');
             adminDeliveryStatus.classList.toggle('is-warning', !data.emailConfigured || pending > 0 || !!data.email_last_failure);
+            var diagnostics = await apiRequest('/api/admin/diagnostics');
+            document.getElementById('adminDiagnostics').textContent = 'Lưu trữ: ' + diagnostics.storage + ' · Webhook: ' + (diagnostics.webhookConfigured ? 'đã cấu hình' : 'chưa cấu hình') + ' · Giao dịch cần kiểm tra trong 24 giờ: ' + diagnostics.unmatched_payments_24h;
         } catch (error) {
             adminDeliveryStatus.textContent = 'Không tải được trạng thái gửi thông báo: ' + (error.message || 'lỗi máy chủ.');
             adminDeliveryStatus.classList.add('is-warning');
         }
     }
+    document.getElementById('adminRetryDelivery').addEventListener('click', async function () {
+        var button = this; button.disabled = true;
+        try {
+            var result = await apiRequest('/api/admin/notifications/retry', { method: 'POST' });
+            showNotice('Đã đưa ' + result.email + ' email và ' + result.push + ' thông báo vào lượt thử lại.', false);
+            await refreshAdminDeliveryStatus();
+        } catch (error) { showNotice(error.message || 'Không thể thử lại thông báo.', false); }
+        finally { button.disabled = false; }
+    });
     adminPushToggle.addEventListener('click', async function () {
         adminPushToggle.disabled = true;
         try {
@@ -1619,14 +1680,18 @@ draw(); upd();
     });
     document.querySelectorAll('#adminFilters [data-admin-filter]').forEach(function (button) {
         button.addEventListener('click', function () {
-            adminFilter = button.dataset.adminFilter;
+            adminFilter = button.dataset.adminFilter; adminPage = 1;
             document.querySelectorAll('#adminFilters [data-admin-filter]').forEach(function (item) {
                 var active = item === button; item.classList.toggle('active', active); item.setAttribute('aria-pressed', String(active));
             });
             renderAdmin()
         })
     });
-    document.getElementById('adminSearch').addEventListener('input', renderAdmin);
+    document.getElementById('adminSearch').addEventListener('input', function () { adminPage = 1; clearTimeout(adminSearchTimer); adminSearchTimer = setTimeout(renderAdmin, 250); });
+    document.getElementById('adminDueDate').addEventListener('change', function () { adminPage = 1; renderAdmin(); });
+    document.getElementById('adminClearDue').addEventListener('click', function () { document.getElementById('adminDueDate').value = ''; adminPage = 1; renderAdmin(); });
+    document.getElementById('adminPrevPage').addEventListener('click', function () { if (adminPage > 1) { adminPage--; renderAdmin(); } });
+    document.getElementById('adminNextPage').addEventListener('click', function () { adminPage++; renderAdmin(); });
     document.getElementById('adminRefresh').addEventListener('click', async function () {
         var button = this; button.disabled = true; button.textContent = 'Đang tải…';
         await renderAdmin(); button.disabled = false; button.textContent = 'Làm mới đơn';
@@ -1636,10 +1701,9 @@ draw(); upd();
         if (curUser() && window.F4TRefreshNotifications) window.F4TRefreshNotifications();
         var activeTab = !pOv.hidden ? (new URLSearchParams(location.hash.split('?')[1] || '').get('tab') || 'info') : '';
         if (adminMode) {
+            pollAdminOrders();
             if (activeTab === 'admin') {
                 if (!isInteractingInsideList('adminList')) { renderAdmin(); refreshAdminDeliveryStatus(); }
-            } else {
-                try { trackAdminOrders((await apiRequest('/api/admin/orders')).orders || []) } catch (e) { }
             }
         }
         if (activeTab === 'history' && !isInteractingInsideList('historyList')) renderHistory();
@@ -1704,6 +1768,7 @@ draw(); upd();
 
     /* API cho phần còn lại của trang / backend */
     window.F4TAuth = {
+        finishOrderRequest: function () { pendingOrderIdempotencyKey = ''; },
         user: curUser, open: openModal, need: function (m) { showNotice(m || NEED, true) }, addOrder: addOrder,
         profile: openProfile, ready: null,
         loginWith: async function (p) {
